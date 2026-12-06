@@ -2,6 +2,10 @@
 
 OpenCode plugin that replicates Claude Code's persistent memory system. TypeScript on Bun; published to npm as compiled `dist/` via semantic-release. One package serves both plugin APIs: OpenCode ≥ 1.18.29 (V1 `server` entry; the dual `{ id, server, setup }` default export needs 1.18.29) and OpenCode 2.x (`@opencode/cli`, V2 `setup` entry, tested on 2.0.22).
 
+## Scope & Claude Code alignment
+
+This plugin's goal is to **align with Claude Code's memory model**, not to build OpenCode-only memory features. Both harnesses share the same memory directory, so do not introduce OpenCode-only per-file semantics (e.g., per-file visibility scopes as in #29, or filename-based `protect` rules as in #66) that Claude Code ignores and cannot enforce — they create a false sense of safety across harnesses. Host-level integration boundaries that do not invent new memory-file semantics (such as `readOnly`) are acceptable; new memory behaviors should follow Claude Code's conventions.
+
 ## Structure
 
 ```
