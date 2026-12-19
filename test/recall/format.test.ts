@@ -81,15 +81,49 @@ describe("recallSelectedMemories", () => {
     const result = recallSelectedMemories(store.scan(), ["long_note.md"])
     expect(result[0]?.content).toContain("This memory file was truncated (first 200 lines)")
     expect(result[0]?.content).toContain("memory_read")
+
+    // Single oversized CJK paragraph still surfaces a UTF-8-safe preview before the notice.
+    seedMemory(store, { fileName: "wide_cjk", name: "Wide CJK", content: "汉".repeat(1500) })
+    const wide = recallSelectedMemories(store.scan(), ["wide_cjk.md"])
+    const wideContent = wide[0]?.content ?? ""
+    expect(wideContent.startsWith("汉".repeat(1365))).toBe(true)
+    expect(wideContent).toContain("This memory file was truncated (4096 byte limit)")
+    expect(wideContent).toContain("wide_cjk.md")
   })
 })
 
 describe("truncateMemoryContent", () => {
-  test("caps lines and bytes", () => {
+  test("caps lines and bytes, snapping normal multi-line content to a line boundary", () => {
     const manyLines = Array.from({ length: 300 }, (_, i) => `l${i}`).join("\n")
     expect(truncateMemoryContent(manyLines).split("\n")).toHaveLength(200)
     const wide = Array.from({ length: 10 }, () => "x".repeat(1000)).join("\n")
-    expect(new TextEncoder().encode(truncateMemoryContent(wide)).length).toBeLessThanOrEqual(4096)
+    const truncatedWide = truncateMemoryContent(wide)
+    expect(new TextEncoder().encode(truncatedWide).length).toBeLessThanOrEqual(4096)
+    expect(truncatedWide.split("\n")).toHaveLength(4)
+  })
+
+  test("keeps a UTF-8 and surrogate-pair-safe prefix for oversized single lines and short heading + long paragraph", () => {
+    const encoder = new TextEncoder()
+    expect(truncateMemoryContent("a".repeat(5000))).toBe("a".repeat(4096))
+
+    // 3-byte CJK: 1365 * 3 = 4095 bytes
+    const cjk = truncateMemoryContent("汉".repeat(1500))
+    expect(cjk).toBe("汉".repeat(1365))
+    expect(encoder.encode(cjk).length).toBe(4095)
+
+    // 4-byte emoji (UTF-16 surrogate pair) straddling the 4096-byte boundary
+    const mixed = truncateMemoryContent(`${"a".repeat(4093)}🚀`)
+    expect(mixed).toBe("a".repeat(4093))
+    expect(mixed.isWellFormed()).toBe(true)
+
+    // Short heading + oversized paragraph falls back to byte prefix instead of dropping >99% of budget
+    const headingAndParagraph = truncateMemoryContent(`# Heading\n\n${"汉".repeat(1500)}`)
+    expect(headingAndParagraph).toBe(`# Heading\n\n${"汉".repeat(1361)}`)
+    expect(encoder.encode(headingAndParagraph).length).toBe(4094)
+
+    // Exact LF/CRLF boundaries leave no dangling trailing `\r`
+    expect(truncateMemoryContent(`line1\r\n${"a".repeat(4088)}\r\nline3`)).toBe(`line1\r\n${"a".repeat(4088)}`)
+    expect(truncateMemoryContent(`${"a".repeat(2500)}\r\n${"b".repeat(2000)}`)).toBe("a".repeat(2500))
   })
 })
 

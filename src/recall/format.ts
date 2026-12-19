@@ -32,27 +32,51 @@ export function formatMemoryFreshnessText(ageInDays: number): string {
   return `This memory is ${ageInDays} days old. Memories are point-in-time observations, not live state — claims about code behavior or file:line citations may be outdated. Verify against current code before asserting as fact.`
 }
 
+function sliceUtf8Bytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return ""
+  let usedBytes = 0
+  let end = 0
+  while (end < text.length) {
+    const cp = text.codePointAt(end) ?? 0
+    const charBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4
+    if (usedBytes + charBytes > maxBytes) break
+    usedBytes += charBytes
+    end += cp > 0xffff ? 2 : 1
+  }
+  return text.slice(0, end)
+}
+
 function truncateWithMeta(content: string): { text: string; truncatedBy: "bytes" | "lines" | undefined } {
   const allLines = content.split("\n")
   const truncatedByLines = allLines.length > MAX_MEMORY_LINES
   const maxLines = truncatedByLines ? allLines.slice(0, MAX_MEMORY_LINES) : allLines
   const lineTruncated = maxLines.join("\n")
-  if (encoder.encode(lineTruncated).length <= MAX_MEMORY_BYTES) {
+  if (utf8ByteLength(lineTruncated) <= MAX_MEMORY_BYTES) {
     return { text: lineTruncated, truncatedBy: truncatedByLines ? "lines" : undefined }
   }
 
-  const kept: string[] = []
-  let usedBytes = 0
-
-  for (const line of maxLines) {
-    const candidate = kept.length === 0 ? line : `\n${line}`
-    const candidateBytes = encoder.encode(candidate).length
-    if (usedBytes + candidateBytes > MAX_MEMORY_BYTES) break
-    kept.push(line)
-    usedBytes += candidateBytes
+  const prefix = sliceUtf8Bytes(lineTruncated, MAX_MEMORY_BYTES)
+  // Exact LF or CRLF line boundary at the byte limit: keep all complete lines without a dangling `\r`.
+  if (lineTruncated[prefix.length] === "\n") {
+    return { text: prefix.endsWith("\r") ? prefix.slice(0, -1) : prefix, truncatedBy: "bytes" }
+  }
+  if (lineTruncated.startsWith("\r\n", prefix.length)) {
+    return { text: prefix, truncatedBy: "bytes" }
   }
 
-  return { text: kept.join("\n"), truncatedBy: "bytes" }
+  // Prefer a clean line boundary for normal multi-line memories, but fall back to the UTF-8-safe
+  // prefix when snapping back would leave less than half the byte budget in non-whitespace text
+  // (e.g. a single >4 KB CJK/JSON line, leading blanks, or a short heading + long paragraph).
+  const lastNewline = prefix.lastIndexOf("\n")
+  if (lastNewline > 0) {
+    const rawBoundary = prefix.slice(0, lastNewline)
+    const onLineBoundary = rawBoundary.endsWith("\r") ? rawBoundary.slice(0, -1) : rawBoundary
+    if (utf8ByteLength(onLineBoundary.trim()) >= MAX_MEMORY_BYTES / 2) {
+      return { text: onLineBoundary, truncatedBy: "bytes" }
+    }
+  }
+
+  return { text: prefix, truncatedBy: "bytes" }
 }
 
 export function truncateMemoryContent(content: string): string {
