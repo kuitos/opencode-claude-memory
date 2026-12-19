@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { readFileSync } from "node:fs"
+import { readFileSync, utimesSync } from "node:fs"
 import { join } from "node:path"
 import { buildMemoryTools } from "../src/host/v1/tools.js"
 import { formatMemorySaveResult, memoryListTitle, memorySaveTitle, memorySearchTitle } from "../src/tools.js"
@@ -204,5 +204,25 @@ describe("buildMemoryTools", () => {
     expect(
       resultOutput((await tools.memory_delete?.execute({ file_name: "team/conventions.md" }, ctx)) as never),
     ).toContain("deleted")
+  })
+
+  test("memory_read prepends a staleness reminder only for memories older than 1 day", async () => {
+    const { tools, store } = setup()
+    const ctx = toolCtx({ sessionID: "main" })
+    const saved = store.save({
+      fileName: "stale_note",
+      name: "stale-note",
+      description: "Old observation",
+      type: "project",
+      content: "Legacy endpoint at src/old.ts:42",
+    })
+    const freshOut = resultOutput((await tools.memory_read?.execute({ file_name: "stale_note" }, ctx)) as never)
+    expect(freshOut).not.toContain("<system-reminder>")
+
+    const fiveDaysAgo = new Date(Date.now() - 5 * 86_400_000)
+    utimesSync(saved.filePath, fiveDaysAgo, fiveDaysAgo)
+    const staleOut = resultOutput((await tools.memory_read?.execute({ file_name: "stale_note" }, ctx)) as never)
+    expect(staleOut).toStartWith("<system-reminder>This memory is 5 days old.")
+    expect(staleOut).toContain("Legacy endpoint at src/old.ts:42")
   })
 })

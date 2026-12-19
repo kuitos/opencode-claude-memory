@@ -34,7 +34,8 @@ src/
 │       ├── agents.ts             # Permission-rule sandbox [*:*:deny, memory_x:*:allow, ...user rules]; host baseline stripped; permissions probe; forkSessionRules
 │       ├── host.ts               # V2Host: MemoryHost over ctx.session / generate.text / agent lookup
 │       ├── fork.ts               # runV2Fork: create → prompt → wait → context → remove; interrupt on timeout
-│       ├── events.ts             # V2SessionEvents (location filtering, busy/idle) + consumeEvents (resubscribe)
+│       ├── events.ts             # V2SessionEvents (location filtering, busy/idle, compaction, admitted user prompts) + consumeEvents (resubscribe)
+│       ├── messages.ts           # V2 context message adapter, turn/recentTools extraction, ignore stripping
 │       ├── transcript.ts         # V2 messages → TranscriptMessage
 │       └── log.ts                # File logger <stateDir>/opencode-memory.log, rotated at LOG_MAX_BYTES
 ├── store/
@@ -46,12 +47,13 @@ src/
 │   └── MemoryStore.ts            # Resolves paths once; list/read/save/delete/search/scan/readIndex; stateDir
 ├── prompt/
 │   ├── sections.ts               # Claude Code prompt text ports (memoryTypes.ts / memdir.ts)
-│   └── systemPrompt.ts           # buildMemorySystemPrompt(store, recalled, opts); AUTO_MEMORY_MARKER
+│   └── systemPrompt.ts           # buildMemorySystemPrompt(store, opts), formatIndexSection; AUTO_MEMORY_MARKER, RECALLED_MEMORY_MARKER
 ├── recall/
 │   ├── selector.ts               # Host-independent LLM selection: prompt, schema, parseSelectedMemories
 │   ├── turn.ts                   # Ignore / resume phrase rules + surfaced-key parsing
-│   ├── format.ts                 # recallSelectedMemories / formatRecalledMemories / truncation / age warning
-│   └── RecallCoordinator.ts      # Per-session turn state, prefetch with bounded wait, session-scoped ignore, TTL eviction
+│   ├── format.ts                 # recallSelectedMemories / formatRecalledReminder / truncation / age warning / MAX_SESSION_RECALL_BYTES
+│   ├── messages.ts               # Shared in-place message anchoring, replay, strict recall-envelope detection
+│   └── RecallCoordinator.ts      # Per-session frozen MEMORY.md, pinned recalls, 60 KB cap, bounded wait, session-scoped ignore, LRU + TTL eviction
 ├── extraction/
 │   ├── prompts.ts                # EXTRACT_PROMPT / AUTODREAM_PROMPT (only copies)
 │   ├── state.ts                  # extraction-state.json (watermarks, autodream gate), atomic writes, v1 lock migration, posixCksum
@@ -135,7 +137,8 @@ test/
 | `FRONTMATTER_MAX_LINES` | 30 | `store/frontmatter.ts` |
 | `MAX_ENTRYPOINT_LINES` / `MAX_ENTRYPOINT_BYTES` | 200 / 25,000 | `store/paths.ts` |
 | recall `MAX_MEMORY_LINES` / `MAX_MEMORY_BYTES` | 200 / 4,096 | `recall/format.ts` |
-| `SESSION_STATE_TTL_MS` (recall) | 1 h | `recall/RecallCoordinator.ts` |
+| `MAX_SESSION_RECALL_BYTES` | 60 KiB | `recall/format.ts` |
+| `SESSION_STATE_TTL_MS` / `MAX_TRACKED_SESSIONS` (recall) | 1 h / 200 | `recall/RecallCoordinator.ts` |
 | `FORK_GRACE_MS` | 60 s | `extraction/ExtractionCoordinator.ts` |
 | `MAX_EXTRACTION_FAILURES` | 3 | `extraction/ExtractionCoordinator.ts` |
 | `SESSION_STATE_TTL_MS` (extraction state) | 30 d | `extraction/state.ts` |

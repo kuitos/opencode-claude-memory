@@ -131,13 +131,16 @@ describe("readOnly: V1 plugin", () => {
     const hooks = await makePlugin({ worktree, claudeConfigDir, options: READ_ONLY, client: selector.client })
 
     await hooks.config?.({} as never)
-    await hooks["experimental.chat.messages.transform"]?.(
-      {} as never,
-      { messages: [userMessage("where does staging run?", "ses_main")] } as never,
-    )
+    const msgOutput = { messages: [userMessage("where does staging run?", "ses_main")] }
+    await hooks["experimental.chat.messages.transform"]?.({} as never, msgOutput as never)
     const output = { system: [] as string[] }
     await hooks["experimental.chat.system.transform"]?.({ sessionID: "ses_main" } as never, output as never)
-    expect(output.system[0]).toContain("Staging Postgres is the `pg` host.")
+    // Recalled memories land in `messages`, keeping `system` cache-stable and read-only.
+    const msgText = msgOutput.messages
+      .flatMap((m) => m.parts.map((p) => (p as { text?: string }).text ?? ""))
+      .join("\n")
+    expect(msgText).toContain("Staging Postgres is the `pg` host.")
+    expect(output.system[0]).not.toContain("Staging Postgres is the `pg` host.")
     expect(output.system[0]).not.toContain("write to it directly")
 
     for (const type of ["session.status", "session.idle"])

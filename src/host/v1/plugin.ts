@@ -2,7 +2,6 @@
 import type { Plugin } from "@opencode-ai/plugin"
 import { parseConfig } from "../../config.js"
 import { buildMemorySystemPrompt } from "../../prompt/systemPrompt.js"
-import { formatRecalledMemories } from "../../recall/format.js"
 import { MemoryStore } from "../../store/MemoryStore.js"
 import { resolveMemoryRoot } from "../../store/paths.js"
 import { OwnedSessions } from "../../util/ownedSessions.js"
@@ -45,21 +44,28 @@ export const createMemoryPlugin =
         extraction.onEvent(event)
       },
 
+      "experimental.session.compacting": async ({ sessionID }) => {
+        recall.onSessionCompacting(sessionID)
+      },
+
       "experimental.chat.messages.transform": async (_input, output) => {
-        recall.onMessagesTransform(output)
+        await recall.onMessagesTransform(output)
       },
 
       "experimental.chat.system.transform": async ({ sessionID }, output) => {
         if (owned.has(sessionID)) return
-        const recalled = await recall.takeRecalled(sessionID)
+        const ignored = recall.isIgnored(sessionID)
+        // Keep `system` byte-identical across the session / compaction epoch: MEMORY.md is frozen
+        // on first sight and per-turn recalled memories are injected into `messages`, never here.
         output.system.push(
-          buildMemorySystemPrompt(store, formatRecalledMemories(recalled), {
-            includeIndex: !recall.isIgnored(sessionID),
+          buildMemorySystemPrompt(store, {
+            includeIndex: !ignored,
+            indexSection: ignored ? undefined : recall.getIndexSection(sessionID),
           }),
         )
       },
 
-      tool: buildMemoryTools(store, extraction),
+      tool: buildMemoryTools(store, extraction, recall),
 
       dispose: async () => {
         extraction.dispose()

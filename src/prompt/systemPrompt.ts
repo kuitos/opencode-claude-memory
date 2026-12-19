@@ -16,15 +16,32 @@ import {
 // find (and, on ignore-memory turns, strip) the plugin's own segment without guessing from headings.
 export const AUTO_MEMORY_MARKER = "<!-- opencode-claude-memory -->"
 
+// Marker inside `<system-reminder>` recall blocks injected into `messages` so ignore-memory
+// stripping, deduplication and extraction guards can recognise plugin-injected recall parts.
+export const RECALLED_MEMORY_MARKER = "<!-- opencode-claude-memory-recall -->"
+
 export const RECALLED_MEMORIES_HEADING = "## Recalled Memories"
 
 export type BuildMemorySystemPromptOptions = {
   includeIndex?: boolean
+  // Pre-rendered, truncated `## MEMORY.md` section cached per session / compaction epoch so
+  // live MEMORY.md edits do not mutate `system` mid-session or re-truncate on every request.
+  indexSection?: string
+}
+
+export function formatIndexSection(indexContent: string, readOnly = false): string {
+  if (indexContent.trim()) {
+    const { content: truncated } = truncateEntrypoint(indexContent)
+    return `## ${ENTRYPOINT_NAME}\n\n${truncated}`
+  }
+  const empty = readOnly
+    ? `${ENTRYPOINT_NAME} is currently empty.`
+    : `Your ${ENTRYPOINT_NAME} is currently empty. When you save new memories, they will appear here.`
+  return `## ${ENTRYPOINT_NAME}\n\n${empty}`
 }
 
 export function buildMemorySystemPrompt(
   store: Pick<MemoryStore, "memoryDir" | "projectDir" | "readIndex"> & { readOnly?: boolean },
-  recalledMemoriesSection?: string,
   options: BuildMemorySystemPromptOptions = {},
 ): string {
   const includeIndex = options.includeIndex ?? true
@@ -90,23 +107,7 @@ export function buildMemorySystemPrompt(
       ]
 
   if (includeIndex) {
-    const indexContent = store.readIndex()
-    if (indexContent.trim()) {
-      const { content: truncated } = truncateEntrypoint(indexContent)
-      lines.push(`## ${ENTRYPOINT_NAME}`, "", truncated)
-    } else {
-      lines.push(
-        `## ${ENTRYPOINT_NAME}`,
-        "",
-        store.readOnly
-          ? `${ENTRYPOINT_NAME} is currently empty.`
-          : `Your ${ENTRYPOINT_NAME} is currently empty. When you save new memories, they will appear here.`,
-      )
-    }
-  }
-
-  if (recalledMemoriesSection?.trim()) {
-    lines.push("", recalledMemoriesSection)
+    lines.push(options.indexSection ?? formatIndexSection(store.readIndex(), Boolean(store.readOnly)))
   }
 
   return lines.join("\n")

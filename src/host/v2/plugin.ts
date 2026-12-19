@@ -8,7 +8,7 @@ import { memoryAgentDefaults } from "../../agents.js"
 import { parseConfig } from "../../config.js"
 import { ExtractionCoordinator } from "../../extraction/ExtractionCoordinator.js"
 import { buildMemorySystemPrompt } from "../../prompt/systemPrompt.js"
-import { formatRecalledMemories } from "../../recall/format.js"
+import { applyPinnedRecalls, findActivePins, resolveTailAnchor } from "../../recall/messages.js"
 import { RecallCoordinator } from "../../recall/RecallCoordinator.js"
 import { MemoryStore } from "../../store/MemoryStore.js"
 import { resolveMemoryRoot } from "../../store/paths.js"
@@ -21,6 +21,14 @@ import { consumeEvents, V2SessionEvents } from "./events.js"
 import type { V2SessionApi } from "./fork.js"
 import { V2Host } from "./host.js"
 import { createFileLogger } from "./log.js"
+import {
+  deriveV2IgnoredFromHistory,
+  extractV2RecentTools,
+  getLastV2UserTurn,
+  stripV2RecallParts,
+  V2_MESSAGE_ADAPTER,
+  type V2ContextMessage,
+} from "./messages.js"
 
 export type V2Context = Plugin.Context
 export type V2Cleanup = Plugin.Cleanup
@@ -104,32 +112,27 @@ export const createV2Setup =
 
       await register("tool.transform", () =>
         ctx.tool.transform((editor) => {
-          for (const spec of buildMemoryToolSpecs(store, extraction)) {
+          for (const spec of buildMemoryToolSpecs(store, extraction, recall)) {
             editor.add(toV2Tool(spec) as unknown as Parameters<typeof editor.add>[0])
           }
         }),
       )
 
-      // Before the prompt is admitted: start the recall selector for this turn.
+      // Before the prompt is admitted: record non-synthetic user prompt IDs without tracking or
+      // calling `generate.text` yet (recall starts in `context` once `isMemoryAgent`, message
+      // history, and the actual dequeued turn are known).
       await register("session.hook(prompt)", () =>
         ctx.session.hook("prompt", (event) => {
           const { sessionID } = event
           if (owned.has(sessionID) || events.isIgnoredFork(sessionID) || host.systemFor(sessionID) !== undefined) return
-          events.track(sessionID)
+          if ((event.metadata as { synthetic?: unknown } | undefined)?.synthetic === true) return
           const text = (event.prompt as { text?: unknown } | undefined)?.text
-          recall.onTurn({
-            sessionID,
-            turnID: event.messageID,
-            query: typeof text === "string" ? text : undefined,
-            // Prompts reach the plugin one by one; there is no history to replay here.
-            ignoredInHistory: () => false,
-            surfaced: () => events.surfacedKeys(sessionID),
-            recentTools: () => [],
-          })
+          if (typeof text === "string") events.recordUserPrompt(sessionID, event.messageID, text)
         }),
       )
 
-      // Before every model request: the fork's own system prompt, or the memory prompt.
+      // Before every model request: the fork's own system prompt, or the cache-safe memory prompt
+      // (frozen MEMORY.md in `system`, pinned recalled memories in `messages`).
       await register("session.hook(context)", () =>
         ctx.session.hook("context", async (event) => {
           const { sessionID } = event
@@ -144,15 +147,57 @@ export const createV2Setup =
             return
           }
           events.track(sessionID)
-          // Everything recalled in this session so far, not only this turn's selection: the system
-          // prompt is rebuilt for every request, so a memory shown once would otherwise vanish after
-          // the first tool call while the selector keeps skipping it as already surfaced.
-          const recalled = events.remember(sessionID, await recall.takeRecalled(sessionID))
-          const ignored = recall.isIgnored(sessionID)
-          const text = buildMemorySystemPrompt(store, ignored ? "" : formatRecalledMemories(recalled), {
+
+          const rawMessages = Array.isArray(event.messages)
+            ? (event.messages as unknown as V2ContextMessage[])
+            : undefined
+
+          let ignored = recall.isIgnored(sessionID)
+          if (rawMessages) {
+            // Prune anchors lost to revert/compaction BEFORE filtering candidates and checking the
+            // 60 KB session budget in `onTurn`.
+            const existingPins = recall.getPinnedRecalls(sessionID)
+            if (existingPins.length > 0) {
+              const active = findActivePins(rawMessages, existingPins, V2_MESSAGE_ADAPTER)
+              if (active.size < existingPins.length) {
+                recall.prunePinnedRecalls(sessionID, (pin) => active.has(pin))
+              }
+            }
+
+            const turn = getLastV2UserTurn(rawMessages, (id, text) => events.matchUserPrompt(sessionID, id, text))
+            ignored = turn
+              ? recall.onTurn({
+                  sessionID,
+                  turnID: `${sessionID}:${turn.id}`,
+                  query: turn.query,
+                  ignoredInHistory: () => deriveV2IgnoredFromHistory(rawMessages),
+                  recentTools: () => extractV2RecentTools(rawMessages),
+                }).ignored
+              : recall.isIgnored(sessionID) || deriveV2IgnoredFromHistory(rawMessages)
+          }
+
+          // Keep `system` byte-identical across the session / compaction epoch: MEMORY.md is frozen
+          // on first sight and recalled memories are pinned in `messages`, never mutated here.
+          const text = buildMemorySystemPrompt(store, {
             includeIndex: !ignored,
+            indexSection: ignored ? undefined : recall.getIndexSection(sessionID),
           })
           event.system.push({ type: "text", text } as (typeof event.system)[number])
+
+          if (!rawMessages) return
+          if (ignored) {
+            stripV2RecallParts(rawMessages)
+            return
+          }
+
+          await recall.consumeAndPin(sessionID, resolveTailAnchor(rawMessages, V2_MESSAGE_ADAPTER))
+
+          const pins = recall.getPinnedRecalls(sessionID)
+          if (pins.length === 0) return
+          const active = applyPinnedRecalls(rawMessages, pins, V2_MESSAGE_ADAPTER)
+          if (active.size < pins.length) {
+            recall.prunePinnedRecalls(sessionID, (pin) => active.has(pin))
+          }
         }),
       )
     }

@@ -21,6 +21,7 @@ import {
 import { ExtractionStateStore } from "../../src/extraction/state.js"
 import { V1ExtractionCoordinator as ExtractionCoordinator } from "../../src/host/v1/coordinators.js"
 import type { ChatMessage } from "../../src/host/v1/sdk.js"
+import { RECALLED_MEMORY_MARKER } from "../../src/prompt/systemPrompt.js"
 import { OwnedSessions } from "../../src/util/ownedSessions.js"
 import {
   type ClientCall,
@@ -681,5 +682,37 @@ describe("ExtractionCoordinator v1 migration (review F11)", () => {
     const coordinator = new ExtractionCoordinator(makeDeps({ store, config, client: makeSelectorClient().client, log }))
     await coordinator.catchUp()
     expect(entries.filter((e) => e.level === "warn")).toEqual([])
+  })
+})
+
+describe("ExtractionCoordinator recall-block guard (#68)", () => {
+  test("ignores exact injected recall envelopes and ignored parts, while preserving user prose quoting the marker", () => {
+    const recallBlock = `<system-reminder>\n${RECALLED_MEMORY_MARKER}\n## Recalled Memories\n\n### Secret (user)\nDo not re-extract\n</system-reminder>`
+    const onlyRecall = [message("user", [textPart(recallBlock)], { id: "u1" })]
+    expect(hasExtractableUserMessage(onlyRecall)).toBe(false)
+    expect(buildConversationForExtraction(onlyRecall, 10_000)).toBe("")
+
+    const onlyIgnored = [
+      message("user", [{ ...textPart("internal ignored text"), ignored: true } as never], { id: "u_ign" }),
+    ]
+    expect(hasExtractableUserMessage(onlyIgnored)).toBe(false)
+    expect(buildConversationForExtraction(onlyIgnored, 10_000)).toBe("")
+
+    const mixed = [
+      message(
+        "user",
+        [
+          textPart(`Real user question mentioning ${RECALLED_MEMORY_MARKER}`),
+          { ...textPart("ignored note"), ignored: true } as never,
+          textPart(recallBlock),
+        ],
+        { id: "u2" },
+      ),
+    ]
+    expect(hasExtractableUserMessage(mixed)).toBe(true)
+    const transcript = buildConversationForExtraction(mixed, 10_000)
+    expect(transcript).toContain(`Real user question mentioning ${RECALLED_MEMORY_MARKER}`)
+    expect(transcript).not.toContain("Do not re-extract")
+    expect(transcript).not.toContain("ignored note")
   })
 })
