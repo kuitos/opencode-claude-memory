@@ -2,6 +2,7 @@
 // function, so the definitions are plain objects and the SDK is only needed as a type.
 import type { Hooks, ToolContext, ToolResult } from "@opencode-ai/plugin"
 import type { ExtractionCoordinator } from "../../extraction/ExtractionCoordinator.js"
+import type { RecallCoordinator } from "../../recall/RecallCoordinator.js"
 import type { MemoryStore } from "../../store/MemoryStore.js"
 import { buildMemoryToolSpecs } from "../../tools.js"
 
@@ -10,9 +11,10 @@ export type MemoryTools = NonNullable<Hooks["tool"]>
 export function buildMemoryTools(
   store: MemoryStore,
   extraction: Pick<ExtractionCoordinator, "recordSave" | "recordDelete">,
+  recall?: Pick<RecallCoordinator, "markSurfaced">,
 ): MemoryTools {
   const tools: Record<string, unknown> = {}
-  for (const spec of buildMemoryToolSpecs(store, extraction)) {
+  for (const spec of buildMemoryToolSpecs(store, extraction, recall)) {
     tools[spec.name] = {
       description: spec.description,
       args: spec.args,

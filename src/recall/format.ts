@@ -1,4 +1,4 @@
-import { RECALLED_MEMORIES_HEADING } from "../prompt/systemPrompt.js"
+import { RECALLED_MEMORIES_HEADING, RECALLED_MEMORY_MARKER } from "../prompt/systemPrompt.js"
 import { type MemoryHeader, readMemoryBody, surfaceKey } from "../store/scan.js"
 
 export type RecalledMemory = {
@@ -13,21 +13,38 @@ export type RecalledMemory = {
 
 const MAX_MEMORY_LINES = 200
 const MAX_MEMORY_BYTES = 4096
+// Cumulative byte budget for recalled memories within one session / compaction epoch, matching
+// Claude Code's RELEVANT_MEMORIES_CONFIG.MAX_SESSION_BYTES (60 KB).
+export const MAX_SESSION_RECALL_BYTES = 60 * 1024
 
 const encoder = new TextEncoder()
 
-export function truncateMemoryContent(content: string): string {
-  const maxLines = content.split("\n").slice(0, MAX_MEMORY_LINES)
+export function utf8ByteLength(text: string): number {
+  return encoder.encode(text).length
+}
+
+export function memoryAgeDays(mtimeMs: number, now: number = Date.now()): number {
+  return Math.max(0, Math.floor((now - mtimeMs) / (1000 * 60 * 60 * 24)))
+}
+
+export function formatMemoryFreshnessText(ageInDays: number): string {
+  if (ageInDays <= 1) return ""
+  return `This memory is ${ageInDays} days old. Memories are point-in-time observations, not live state — claims about code behavior or file:line citations may be outdated. Verify against current code before asserting as fact.`
+}
+
+function truncateWithMeta(content: string): { text: string; truncatedBy: "bytes" | "lines" | undefined } {
+  const allLines = content.split("\n")
+  const truncatedByLines = allLines.length > MAX_MEMORY_LINES
+  const maxLines = truncatedByLines ? allLines.slice(0, MAX_MEMORY_LINES) : allLines
   const lineTruncated = maxLines.join("\n")
   if (encoder.encode(lineTruncated).length <= MAX_MEMORY_BYTES) {
-    return lineTruncated
+    return { text: lineTruncated, truncatedBy: truncatedByLines ? "lines" : undefined }
   }
 
-  const lines = lineTruncated.split("\n")
   const kept: string[] = []
   let usedBytes = 0
 
-  for (const line of lines) {
+  for (const line of maxLines) {
     const candidate = kept.length === 0 ? line : `\n${line}`
     const candidateBytes = encoder.encode(candidate).length
     if (usedBytes + candidateBytes > MAX_MEMORY_BYTES) break
@@ -35,7 +52,18 @@ export function truncateMemoryContent(content: string): string {
     usedBytes += candidateBytes
   }
 
-  return kept.join("\n")
+  return { text: kept.join("\n"), truncatedBy: "bytes" }
+}
+
+export function truncateMemoryContent(content: string): string {
+  return truncateWithMeta(content).text
+}
+
+function truncateMemoryContentWithNotice(content: string, fileName: string): string {
+  const { text, truncatedBy } = truncateWithMeta(content)
+  if (!truncatedBy) return text
+  const reason = truncatedBy === "bytes" ? `${MAX_MEMORY_BYTES} byte limit` : `first ${MAX_MEMORY_LINES} lines`
+  return `${text}\n\n> This memory file was truncated (${reason}). Use the memory_read tool to view the complete file (${fileName}).`
 }
 
 function recalledMemoryFromHeader(header: MemoryHeader, content: string, now: number): RecalledMemory {
@@ -45,8 +73,8 @@ function recalledMemoryFromHeader(header: MemoryHeader, content: string, now: nu
     name: header.name,
     type: header.type,
     description: header.description,
-    content: truncateMemoryContent(content),
-    ageInDays: Math.max(0, Math.floor((now - header.mtimeMs) / (1000 * 60 * 60 * 24))),
+    content: truncateMemoryContentWithNotice(content, header.filename),
+    ageInDays: memoryAgeDays(header.mtimeMs, now),
   }
 }
 
@@ -84,8 +112,8 @@ export function recallSelectedMemories(
 }
 
 function formatAgeWarning(ageInDays: number): string {
-  if (ageInDays <= 1) return ""
-  return `\n> This memory is ${ageInDays} days old. Memories are point-in-time observations, not live state — claims about code behavior or file:line citations may be outdated. Verify against current code before asserting as fact.\n`
+  const freshness = formatMemoryFreshnessText(ageInDays)
+  return freshness ? `\n> ${freshness}\n` : ""
 }
 
 export function formatRecalledMemories(memories: readonly RecalledMemory[]): string {
@@ -102,4 +130,13 @@ export function formatRecalledMemories(memories: readonly RecalledMemory[]): str
     "",
     sections.join("\n\n"),
   ].join("\n")
+}
+
+// Wraps recalled memories as a self-contained `<system-reminder>` message block. Callers compute
+// this once when a recall batch lands and pin the exact string so prompt-cache bytes stay stable
+// across subsequent turns (even across midnight when `ageInDays` would otherwise change).
+export function formatRecalledReminder(memories: readonly RecalledMemory[]): string {
+  const body = formatRecalledMemories(memories)
+  if (!body) return ""
+  return `<system-reminder>\n${RECALLED_MEMORY_MARKER}\n${body}\n</system-reminder>`
 }

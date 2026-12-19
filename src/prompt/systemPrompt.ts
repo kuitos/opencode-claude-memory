@@ -16,10 +16,17 @@ import {
 // find (and, on ignore-memory turns, strip) the plugin's own segment without guessing from headings.
 export const AUTO_MEMORY_MARKER = "<!-- opencode-claude-memory -->"
 
+// Marker inside `<system-reminder>` recall blocks injected into `messages` so ignore-memory
+// stripping, deduplication and extraction guards can recognise plugin-injected recall parts.
+export const RECALLED_MEMORY_MARKER = "<!-- opencode-claude-memory-recall -->"
+
 export const RECALLED_MEMORIES_HEADING = "## Recalled Memories"
 
 export type BuildMemorySystemPromptOptions = {
   includeIndex?: boolean
+  // Frozen MEMORY.md snapshot for the current session / compaction epoch. When omitted, reads
+  // `store.readIndex()` live.
+  indexContent?: string
 }
 
 export function buildMemorySystemPrompt(
@@ -90,7 +97,7 @@ export function buildMemorySystemPrompt(
       ]
 
   if (includeIndex) {
-    const indexContent = store.readIndex()
+    const indexContent = options.indexContent ?? store.readIndex()
     if (indexContent.trim()) {
       const { content: truncated } = truncateEntrypoint(indexContent)
       lines.push(`## ${ENTRYPOINT_NAME}`, "", truncated)

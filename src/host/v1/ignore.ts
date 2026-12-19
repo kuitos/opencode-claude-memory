@@ -1,5 +1,5 @@
 // "Ignore memory" handling over the V1 message shape; the phrase rules live in recall/turn.ts.
-import { AUTO_MEMORY_MARKER } from "../../prompt/systemPrompt.js"
+import { AUTO_MEMORY_MARKER, RECALLED_MEMORY_MARKER } from "../../prompt/systemPrompt.js"
 import { deriveIgnoredFromQueries } from "../../recall/turn.js"
 import { extractUserQuery, roleOf } from "./messages.js"
 import type { ChatMessage, MessagePart } from "./sdk.js"
@@ -18,15 +18,17 @@ export function deriveIgnoredFromHistory(messages: readonly ChatMessage[]): bool
 export function isAutoMemoryPart(part: MessagePart): boolean {
   if (!part || typeof part !== "object") return false
   const text = (part as { text?: unknown }).text
-  return typeof text === "string" && text.trimStart().startsWith(AUTO_MEMORY_MARKER)
+  if (typeof text !== "string") return false
+  return text.trimStart().startsWith(AUTO_MEMORY_MARKER) || text.includes(RECALLED_MEMORY_MARKER)
 }
 
-// Drops the plugin's own system segment from system-role messages; messages left without parts
-// are removed entirely.
+// Drops the plugin's own system segment from system-role messages and its injected recall reminder
+// parts from user-role messages; messages left without parts are removed entirely.
 export function stripAutoMemoryParts(messages: readonly ChatMessage[]): ChatMessage[] {
   return messages
     .map((message) => {
-      if (roleOf(message) !== "system" || !Array.isArray(message.parts)) return message
+      const role = roleOf(message)
+      if ((role !== "system" && role !== "user") || !Array.isArray(message.parts)) return message
       const parts = message.parts.filter((part) => !isAutoMemoryPart(part))
       return parts.length === message.parts.length ? message : { ...message, parts }
     })

@@ -13,7 +13,7 @@ import plugin, {
   MemoryStore,
   PLUGIN_ID,
 } from "../src/index.js"
-import { AUTO_MEMORY_MARKER } from "../src/prompt/systemPrompt.js"
+import { AUTO_MEMORY_MARKER, RECALLED_MEMORY_MARKER } from "../src/prompt/systemPrompt.js"
 import {
   callOptions,
   cleanupTempDirs,
@@ -133,7 +133,13 @@ describe("system prompt injection", () => {
 })
 
 describe("recall prefetch end to end", () => {
-  test("a single-step turn gets recalled memories in its first system prompt without any extra tick", async () => {
+  const recallParts = (messages: Awaited<ReturnType<typeof messagesTransform>>): string[] =>
+    messages
+      .flatMap((m) => m.parts)
+      .map((p) => (p as { text?: unknown }).text)
+      .filter((t): t is string => typeof t === "string" && t.includes(RECALLED_MEMORY_MARKER))
+
+  test("a single-step turn injects recalled memories into messages while keeping system cache-stable", async () => {
     const { client, calls } = makeSelectorClient((text) =>
       text.includes("database_rules.md") ? ["database_rules.md"] : [],
     )
@@ -151,7 +157,7 @@ describe("recall prefetch end to end", () => {
       content: "Update the changelog before publishing.",
     })
 
-    await messagesTransform(hooks, [
+    const transformed = await messagesTransform(hooks, [
       userMessage("How should we test database changes?", "real-session", { id: "user-message-1" }),
     ])
     const prompt = await systemTransform(hooks, "real-session")
@@ -167,13 +173,15 @@ describe("recall prefetch end to end", () => {
     expect(promptText).toContain("database_rules.md")
     expect(promptText).toContain("release_notes.md")
 
-    const recalled = prompt.split("## Recalled Memories")[1] ?? ""
+    // Recalled memories live in `messages`, NEVER in `system`.
+    expect(prompt).not.toContain("## Recalled Memories")
+    const recalled = recallParts(transformed).join("\n")
     expect(recalled).toContain("Database Test Rules")
     expect(recalled).toContain("Run integration tests against a real database, not mocks.")
     expect(recalled).not.toContain("Release Notes")
   })
 
-  test("a slow selector is not awaited beyond recall.waitMs and is injected on the next call", async () => {
+  test("a slow selector is not awaited beyond recall.waitMs and pins at the step-2 tail without mutating step 1 or system", async () => {
     const { client, raw } = makeSelectorClient()
     const gate = deferred<unknown>()
     raw.session.prompt = async () => {
@@ -182,18 +190,34 @@ describe("recall prefetch end to end", () => {
     }
     const hooks = await makePlugin({ client, options: { recall: { waitMs: 20 } } })
     await runTool(hooks, "memory_save", DB_MEMORY)
-    await messagesTransform(hooks, [userMessage("How should we test database changes?", "ses_slow", { id: "m1" })])
+    const u1 = userMessage("How should we test database changes?", "ses_slow", { id: "m1" })
+    const a1 = message("assistant", [toolPart("grep")], { sessionID: "ses_slow", id: "a1" })
+    const a2 = message("assistant", [toolPart("read")], { sessionID: "ses_slow", id: "a2" })
 
-    const first = await systemTransform(hooks, "ses_slow")
-    expect(first).toContain("## MEMORY.md")
-    expect(first).not.toContain("## Recalled Memories")
+    const step1 = await messagesTransform(hooks, [u1])
+    const sys1 = await systemTransform(hooks, "ses_slow")
+    expect(sys1).toContain("## MEMORY.md")
+    expect(sys1).not.toContain("## Recalled Memories")
+    expect(recallParts(step1)).toEqual([])
 
     gate.resolve(undefined)
     await new Promise((resolve) => setTimeout(resolve, 5))
-    const second = await systemTransform(hooks, "ses_slow")
-    expect(second).toContain("## Recalled Memories")
-    expect(second).toContain("Database Test Rules")
-    expect(await systemTransform(hooks, "ses_slow")).not.toContain("## Recalled Memories")
+
+    // Step 2: recall settled after step 1, so it lands AFTER `a1` (tail), never mutating `u1` or `system`.
+    const step2 = await messagesTransform(hooks, [u1, a1])
+    const sys2 = await systemTransform(hooks, "ses_slow")
+    expect(sys2).toBe(sys1)
+    expect(step2).toHaveLength(3)
+    expect(step2[0]?.parts).toHaveLength(1)
+    expect(step2[1]?.info.id).toBe("a1")
+    expect(recallParts(step2.slice(2, 3)).join("\n")).toContain("Database Test Rules")
+
+    // Step 3: stays anchored right after `a1` (before `a2`) so prefix up to step 2 is byte-identical.
+    const step3 = await messagesTransform(hooks, [u1, a1, a2])
+    expect(step3).toHaveLength(4)
+    expect(step3[1]?.info.id).toBe("a1")
+    expect(recallParts(step3.slice(2, 3)).join("\n")).toContain("Database Test Rules")
+    expect(step3[3]?.info.id).toBe("a2")
   })
 
   test("completed tool parts are passed to the selector and already surfaced memories are not re-selected", async () => {
@@ -207,23 +231,54 @@ describe("recall prefetch end to end", () => {
       content: "How to use grep tool",
     })
 
-    await messagesTransform(hooks, [
-      userMessage("Search the codebase", "ses_tools", { id: "m1" }),
-      message("assistant", [toolPart("grep")], { sessionID: "ses_tools" }),
-    ])
-    const first = await systemTransform(hooks, "ses_tools")
-    expect(first).toContain("### Grep Tool API (reference)")
+    const m1 = userMessage("Search the codebase", "ses_tools", { id: "m1" })
+    const a1 = message("assistant", [toolPart("grep")], { sessionID: "ses_tools", id: "a1" })
+    const first = await messagesTransform(hooks, [m1, a1])
+    expect(recallParts(first).join("\n")).toContain("### Grep Tool API (reference)")
     const promptCall = calls.find((c) => c.method === "prompt")
     const promptText = callOptions<{ body: { parts: Array<{ text: string }> } }>(promptCall).body.parts[0]?.text ?? ""
     expect(promptText).toContain("Recently used tools: grep")
 
-    await messagesTransform(hooks, [
-      message("system", [textPart(first)], { sessionID: "ses_tools" }),
-      userMessage("Tell me about grep again", "ses_tools", { id: "m2" }),
-    ])
-    const second = await systemTransform(hooks, "ses_tools")
-    expect(second).not.toContain("## Recalled Memories")
+    const m2 = userMessage("Tell me about grep again", "ses_tools", { id: "m2" })
+    const second = await messagesTransform(hooks, [m1, a1, m2])
+    // Still pinned at its original position, and the selector is NOT called a second time.
     expect(calls.filter((c) => c.method === "prompt")).toHaveLength(1)
+    expect(recallParts(second)).toHaveLength(1)
+  })
+
+  test("freezes MEMORY.md in system across memory_save until compaction, and skips synthetic turns", async () => {
+    const { client, calls } = makeSelectorClient([["database_rules.md"]])
+    const hooks = await makePlugin({ client })
+    await runTool(hooks, "memory_save", DB_MEMORY)
+
+    const u1 = userMessage("How should we test database changes?", "ses_cache", { id: "u1" })
+    await messagesTransform(hooks, [u1])
+    const sysBefore = await systemTransform(hooks, "ses_cache")
+    expect(sysBefore).toContain("Database Test Rules")
+
+    // Saving a new memory mid-session must NOT mutate `system` (preserves Anthropic/Vertex prompt cache).
+    await runTool(hooks, "memory_save", {
+      file_name: "deploy_rules",
+      name: "Deploy Rules",
+      description: "Never deploy on Fridays",
+      type: "feedback",
+      content: "No Friday deploys.",
+    })
+    // A synthetic user message (e.g. background subagent notification) must not trigger recall either.
+    const synthetic = message("user", [{ ...textPart("Background task completed."), synthetic: true } as never], {
+      sessionID: "ses_cache",
+      id: "u_syn",
+    })
+    await messagesTransform(hooks, [u1, synthetic])
+    const sysAfterSave = await systemTransform(hooks, "ses_cache")
+    expect(sysAfterSave).toBe(sysBefore)
+    expect(sysAfterSave).not.toContain("Deploy Rules")
+    expect(calls.filter((c) => c.method === "prompt")).toHaveLength(1)
+
+    // After compaction, MEMORY.md snapshot refreshes cleanly on the next request.
+    await emit(hooks, { type: "session.compacted", properties: { sessionID: "ses_cache" } } as never)
+    const sysAfterCompact = await systemTransform(hooks, "ses_cache")
+    expect(sysAfterCompact).toContain("Deploy Rules")
   })
 })
 

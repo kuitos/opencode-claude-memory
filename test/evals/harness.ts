@@ -4,6 +4,7 @@ import { join } from "node:path"
 import type { Hooks, PluginInput } from "@opencode-ai/plugin"
 import type { ChatMessage, OpencodeClient } from "../../src/host/v1/sdk.js"
 import { createMemoryPlugin } from "../../src/index.js"
+import { RECALLED_MEMORY_MARKER } from "../../src/prompt/systemPrompt.js"
 import { MemoryStore } from "../../src/store/MemoryStore.js"
 import type { EvalMessage, SeedMemory, TaskEvalCase } from "./fixtures.js"
 import type { TaskEvalJudge, TaskEvalJudgeResult } from "./judges.js"
@@ -106,7 +107,15 @@ async function renderSystemPrompt(
 
   const system = { system: [] as string[] }
   await hooks["experimental.chat.system.transform"]?.({ sessionID, model: {} as never }, system)
-  return system.system.join("\n\n")
+  const injectedRecalls: string[] = []
+  for (const message of output.messages) {
+    if (!Array.isArray(message.parts)) continue
+    for (const part of message.parts) {
+      const text = (part as { text?: unknown }).text
+      if (typeof text === "string" && text.includes(RECALLED_MEMORY_MARKER)) injectedRecalls.push(text)
+    }
+  }
+  return [...system.system, ...injectedRecalls].join("\n\n")
 }
 
 export async function runTaskEvalCase(taskCase: TaskEvalCase, judge: TaskEvalJudge): Promise<TaskEvalResult> {

@@ -73,6 +73,15 @@ describe("recallSelectedMemories", () => {
     const result = recallSelectedMemories(store.scan(), ["team/conventions.md"])
     expect(result[0]).toMatchObject({ fileName: "team/conventions.md", content: "Use PRs" })
   })
+
+  test("appends a truncation notice when a recalled memory exceeds line or byte limits", () => {
+    const store = makeStore()
+    const longBody = Array.from({ length: 250 }, (_, i) => `line ${i}`).join("\n")
+    seedMemory(store, { fileName: "long_note", name: "Long Note", content: longBody })
+    const result = recallSelectedMemories(store.scan(), ["long_note.md"])
+    expect(result[0]?.content).toContain("This memory file was truncated (first 200 lines)")
+    expect(result[0]?.content).toContain("memory_read")
+  })
 })
 
 describe("truncateMemoryContent", () => {

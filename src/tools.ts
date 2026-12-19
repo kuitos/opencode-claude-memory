@@ -6,8 +6,11 @@
 import { z } from "zod/v4"
 import type { MemoryToolName } from "./agents.js"
 import type { ExtractionCoordinator } from "./extraction/ExtractionCoordinator.js"
+import { formatMemoryFreshnessText, memoryAgeDays } from "./recall/format.js"
+import type { RecallCoordinator } from "./recall/RecallCoordinator.js"
 import { MEMORY_TYPES, type MemoryType } from "./store/frontmatter.js"
 import type { MemoryStore, SaveMemoryResult } from "./store/MemoryStore.js"
+import { surfaceKey } from "./store/scan.js"
 
 // Tool result for memory_save. Inside an extraction fork, `savedThisRun` (file names already saved
 // by this fork, in order) is appended as an explicit done-signal so the model does not lose track on
@@ -80,6 +83,7 @@ const WRITING_TOOLS: readonly string[] = ["memory_save", "memory_delete"]
 export function buildMemoryToolSpecs(
   store: MemoryStore,
   extraction: Pick<ExtractionCoordinator, "recordSave" | "recordDelete">,
+  recall?: Pick<RecallCoordinator, "markSurfaced">,
 ): MemoryToolSpec[] {
   const specs: MemoryToolSpec[] = [
     {
@@ -126,17 +130,19 @@ export function buildMemoryToolSpecs(
       },
       async execute(args, ctx) {
         const type = str(args, "type") as MemoryType
+        const name = str(args, "name")
         const outcome = store.save({
           fileName: str(args, "file_name"),
-          name: str(args, "name"),
+          name,
           description: str(args, "description"),
           type,
           content: str(args, "content"),
           ...(str(args, "title").trim() ? { title: str(args, "title") } : {}),
         })
+        recall?.markSurfaced(ctx.sessionID, surfaceKey({ name, type }))
         const savedThisRun = extraction.recordSave(ctx.sessionID, outcome.fileName)
         return {
-          title: memorySaveTitle(type, str(args, "title").trim() || str(args, "name")),
+          title: memorySaveTitle(type, str(args, "title").trim() || name),
           output: formatMemorySaveResult(outcome, savedThisRun),
         }
       },
@@ -206,13 +212,16 @@ export function buildMemoryToolSpecs(
       args: {
         file_name: z.string().describe(`File name of the memory to read (${FILE_NAME_HINT})`),
       },
-      async execute(args) {
+      async execute(args, ctx) {
         const fileName = str(args, "file_name")
         const entry = store.read(fileName)
         if (!entry) return { title: fileName, output: `Memory "${fileName}" not found.` }
+        recall?.markSurfaced(ctx.sessionID, surfaceKey(entry))
+        const freshness = formatMemoryFreshnessText(memoryAgeDays(entry.mtimeMs))
+        const prefix = freshness ? `<system-reminder>${freshness}</system-reminder>\n\n` : ""
         return {
           title: fileName,
-          output: `# ${entry.name}\n**Type:** ${entry.type}\n**Description:** ${entry.description}\n\n${entry.body}`,
+          output: `${prefix}# ${entry.name}\n**Type:** ${entry.type}\n**Description:** ${entry.description}\n\n${entry.body}`,
         }
       },
     },

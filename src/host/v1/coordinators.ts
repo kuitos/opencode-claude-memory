@@ -3,32 +3,84 @@
 import { ExtractionCoordinator } from "../../extraction/ExtractionCoordinator.js"
 import { RecallCoordinator } from "../../recall/RecallCoordinator.js"
 import { deriveIgnoredFromHistory, detectIgnoreMemory, stripAutoMemoryParts } from "./ignore.js"
-import { buildTurnID, collectSurfacedMemoryKeys, extractRecentTools, getLastUserQuery } from "./messages.js"
+import {
+  applyV1PinnedRecalls,
+  buildTurnID,
+  collectSurfacedMemoryKeys,
+  extractRecentTools,
+  getLastUserQuery,
+  latestCompactionSummaryID,
+  resolveV1TailAnchor,
+  type V1RecallAnchor,
+} from "./messages.js"
 import type { ChatMessage, PluginEvent } from "./sdk.js"
 
 export class V1RecallCoordinator extends RecallCoordinator {
-  // `experimental.chat.messages.transform`: derive the turn state and start the selector prefetch.
-  onMessagesTransform(output: { messages: ChatMessage[] }): void {
+  // Latest compaction summary assistant message ID seen per session, so compaction refreshes the
+  // frozen MEMORY.md snapshot and recall pins even if `session.compacted` was not observed.
+  private readonly compactionIDs = new Map<string, string>()
+
+  // `experimental.chat.messages.transform`: derive the turn state, start the selector prefetch,
+  // and inject pinned/newly settled recalled memories into `messages` (never `system`) so prior
+  // cached turns stay byte-identical.
+  async onMessagesTransform(output: { messages: ChatMessage[] }): Promise<void> {
     const turn = getLastUserQuery(output.messages)
     const { sessionID } = turn
     if (!sessionID) {
       if (detectIgnoreMemory(turn.query)) output.messages = stripAutoMemoryParts(output.messages)
       return
     }
+    if (this.deps.owned.has(sessionID)) return
+
+    const summaryID = latestCompactionSummaryID(output.messages) ?? ""
+    const previousSummaryID = this.compactionIDs.get(sessionID)
+    if (previousSummaryID === undefined) {
+      this.compactionIDs.set(sessionID, summaryID)
+    } else if (summaryID !== "" && previousSummaryID !== summaryID) {
+      this.compactionIDs.set(sessionID, summaryID)
+      this.onCompacted(sessionID)
+    }
+
     const messages = output.messages
-    const { ignored } = this.onTurn({
-      sessionID,
-      turnID: buildTurnID(sessionID, turn),
-      query: turn.query,
-      ignoredInHistory: () => deriveIgnoredFromHistory(messages),
-      surfaced: () => collectSurfacedMemoryKeys(messages),
-      recentTools: () => extractRecentTools(messages),
-    })
-    if (ignored) output.messages = stripAutoMemoryParts(output.messages)
+    const { ignored } =
+      turn.query !== undefined
+        ? this.onTurn({
+            sessionID,
+            turnID: buildTurnID(sessionID, turn),
+            query: turn.query,
+            ignoredInHistory: () => deriveIgnoredFromHistory(messages),
+            surfaced: () => collectSurfacedMemoryKeys(messages),
+            recentTools: () => extractRecentTools(messages),
+          })
+        : { ignored: this.syncIgnoredFromHistory(sessionID, () => deriveIgnoredFromHistory(messages)) }
+
+    if (ignored) {
+      output.messages = stripAutoMemoryParts(output.messages)
+      return
+    }
+
+    const tailAnchor = resolveV1TailAnchor(output.messages)
+    const newlyRecalled = await this.takeRecalled(sessionID)
+    if (newlyRecalled.length > 0 && tailAnchor) {
+      this.pinRecalled(sessionID, tailAnchor, newlyRecalled)
+    }
+
+    const pins = this.getPinnedRecalls<V1RecallAnchor>(sessionID)
+    if (pins.length === 0) return
+    const applied = applyV1PinnedRecalls(output.messages, pins, sessionID)
+    output.messages = applied.messages
+    if (applied.active.size < pins.length) {
+      this.prunePinnedRecalls(sessionID, (pin) => applied.active.has(pin as never))
+    }
   }
 
   onEvent(event: PluginEvent): void {
-    if (event.type === "session.deleted") this.forget(event.properties.info.id)
+    if (event.type === "session.deleted") {
+      this.compactionIDs.delete(event.properties.info.id)
+      this.forget(event.properties.info.id)
+    } else if (event.type === "session.compacted") {
+      this.onCompacted(event.properties.sessionID)
+    }
   }
 }
 

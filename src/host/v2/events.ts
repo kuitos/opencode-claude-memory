@@ -4,13 +4,12 @@
 // location at all, so the adapter only acts on sessions it knows belong to its own location: those
 // created here (`session.created` with this location) or seen by the location-scoped prompt and
 // context hooks. Turn boundaries: `session.execution.started` = busy, `succeeded` / `failed` /
-// `interrupted` = idle. The deprecated `session.status` / `session.idle` events are honoured too.
+// `interrupted` = idle. Compaction end (`session.compaction.ended`) refreshes the frozen
+// MEMORY.md snapshot and clears recall pins. The deprecated `session.status` / `session.idle`
+// events are honoured too.
 import { MEMORY_AGENTS, type MemoryAgents } from "../../config.js"
 import type { ExtractionCoordinator } from "../../extraction/ExtractionCoordinator.js"
-import type { RecalledMemory } from "../../recall/format.js"
 import { type RecallCoordinator, SESSION_STATE_TTL_MS } from "../../recall/RecallCoordinator.js"
-import type { MemoryType } from "../../store/frontmatter.js"
-import { surfaceKey } from "../../store/scan.js"
 import type { OwnedSessions } from "../../util/ownedSessions.js"
 import { isMemoryAgent } from "./agents.js"
 import { isMemoryForkMetadata } from "./fork.js"
@@ -43,7 +42,7 @@ function rememberBounded(set: Set<string>, id: string, maxSize = MAX_IGNORED_FOR
 export type V2EventDeps = {
   directory: string
   owned: OwnedSessions
-  recall: Pick<RecallCoordinator, "forget">
+  recall: Pick<RecallCoordinator, "forget"> & Partial<Pick<RecallCoordinator, "onCompacted">>
   extraction: Pick<ExtractionCoordinator, "onSessionIdle" | "onSessionStatus" | "onSessionDeleted">
   agents?: MemoryAgents
   now?: () => number
@@ -54,10 +53,10 @@ export class V2SessionEvents {
   // SESSION_STATE_TTL_MS are evicted so a long-running server does not leak; the next prompt or
   // context hook tracks the session again.
   private readonly sessions = new Map<string, number>()
-  // Memories recalled per session, keyed by `surfaceKey`. V2 rebuilds the system prompt for every
-  // model request and does not keep it in the history, so the recalled section is re-injected on
-  // every request (not only the first one of a turn) and its keys are what the selector skips.
-  private readonly recalled = new Map<string, Map<string, RecalledMemory>>()
+  // Latest successful recent-tool list observed from `session.hook("context")` per session, so
+  // `session.hook("prompt")` (which has no message history) can pass accurate `recentTools` to
+  // the recall selector on the next turn.
+  private readonly lastRecentTools = new Map<string, readonly string[]>()
   // Bounded sets of plugin forks that carry no `parentID` on V2: `seenForks` captures forks
   // announced on `session.created` (including when it races ahead of `session.create()`), while
   // `retainedForks` keeps forks whose cleanup delete failed or that a context hook observed under
@@ -97,21 +96,13 @@ export class V2SessionEvents {
     return this.sessions.has(sessionID)
   }
 
-  surfacedKeys(sessionID: string): ReadonlySet<string> {
-    return new Set(this.recalled.get(sessionID)?.keys() ?? [])
+  setRecentTools(sessionID: string, tools: readonly string[]): void {
+    if (this.deps.owned.has(sessionID) || this.isIgnoredFork(sessionID)) return
+    this.lastRecentTools.set(sessionID, tools)
   }
 
-  // Adds the memories recalled for this request and returns everything recalled so far in the session.
-  remember(sessionID: string, memories: readonly RecalledMemory[]): RecalledMemory[] {
-    let session = this.recalled.get(sessionID)
-    if (!session && memories.length > 0) {
-      session = new Map()
-      this.recalled.set(sessionID, session)
-    }
-    for (const memory of memories) {
-      session?.set(surfaceKey({ name: memory.name, type: memory.type as MemoryType }), memory)
-    }
-    return [...(session?.values() ?? [])]
+  recentTools(sessionID: string): readonly string[] {
+    return this.lastRecentTools.get(sessionID) ?? []
   }
 
   private evictStale(now: number): void {
@@ -119,7 +110,7 @@ export class V2SessionEvents {
     for (const [id, seenAt] of this.sessions) {
       if (seenAt >= cutoff) continue
       this.sessions.delete(id)
-      this.recalled.delete(id)
+      this.lastRecentTools.delete(id)
     }
   }
 
@@ -149,7 +140,10 @@ export class V2SessionEvents {
     if (this.deps.owned.has(sessionID) || this.isIgnoredFork(sessionID) || !this.sessions.has(sessionID)) return
     this.sessions.set(sessionID, this.now())
 
-    if (type === "session.execution.started") {
+    if (type === "session.compaction.ended" || type === "session.compacted") {
+      this.lastRecentTools.delete(sessionID)
+      this.deps.recall.onCompacted?.(sessionID)
+    } else if (type === "session.execution.started") {
       this.deps.extraction.onSessionStatus(sessionID, "busy")
     } else if (IDLE_EVENTS.includes(type)) {
       this.deps.extraction.onSessionIdle(sessionID)
@@ -162,7 +156,7 @@ export class V2SessionEvents {
 
   private forget(sessionID: string): void {
     this.sessions.delete(sessionID)
-    this.recalled.delete(sessionID)
+    this.lastRecentTools.delete(sessionID)
     this.deps.recall.forget(sessionID)
     this.deps.extraction.onSessionDeleted(sessionID)
   }

@@ -8,7 +8,6 @@ import { memoryAgentDefaults } from "../../agents.js"
 import { parseConfig } from "../../config.js"
 import { ExtractionCoordinator } from "../../extraction/ExtractionCoordinator.js"
 import { buildMemorySystemPrompt } from "../../prompt/systemPrompt.js"
-import { formatRecalledMemories } from "../../recall/format.js"
 import { RecallCoordinator } from "../../recall/RecallCoordinator.js"
 import { MemoryStore } from "../../store/MemoryStore.js"
 import { resolveMemoryRoot } from "../../store/paths.js"
@@ -21,6 +20,15 @@ import { consumeEvents, V2SessionEvents } from "./events.js"
 import type { V2SessionApi } from "./fork.js"
 import { V2Host } from "./host.js"
 import { createFileLogger } from "./log.js"
+import {
+  applyV2PinnedRecalls,
+  deriveV2IgnoredFromHistory,
+  extractV2RecentTools,
+  resolveV2TailAnchor,
+  stripV2RecallParts,
+  type V2ContextMessage,
+  type V2RecallAnchor,
+} from "./messages.js"
 
 export type V2Context = Plugin.Context
 export type V2Cleanup = Plugin.Cleanup
@@ -104,7 +112,7 @@ export const createV2Setup =
 
       await register("tool.transform", () =>
         ctx.tool.transform((editor) => {
-          for (const spec of buildMemoryToolSpecs(store, extraction)) {
+          for (const spec of buildMemoryToolSpecs(store, extraction, recall)) {
             editor.add(toV2Tool(spec) as unknown as Parameters<typeof editor.add>[0])
           }
         }),
@@ -115,21 +123,23 @@ export const createV2Setup =
         ctx.session.hook("prompt", (event) => {
           const { sessionID } = event
           if (owned.has(sessionID) || events.isIgnoredFork(sessionID) || host.systemFor(sessionID) !== undefined) return
+          if ((event.metadata as { synthetic?: unknown } | undefined)?.synthetic === true) return
           events.track(sessionID)
           const text = (event.prompt as { text?: unknown } | undefined)?.text
           recall.onTurn({
             sessionID,
             turnID: event.messageID,
             query: typeof text === "string" ? text : undefined,
-            // Prompts reach the plugin one by one; there is no history to replay here.
-            ignoredInHistory: () => false,
-            surfaced: () => events.surfacedKeys(sessionID),
-            recentTools: () => [],
+            // Prompts reach the plugin one by one; history is replayed in the context hook once
+            // `event.messages` is available.
+            surfaced: () => new Set(),
+            recentTools: () => events.recentTools(sessionID),
           })
         }),
       )
 
-      // Before every model request: the fork's own system prompt, or the memory prompt.
+      // Before every model request: the fork's own system prompt, or the cache-safe memory prompt
+      // (frozen MEMORY.md in `system`, pinned recalled memories in `messages`).
       await register("session.hook(context)", () =>
         ctx.session.hook("context", async (event) => {
           const { sessionID } = event
@@ -144,15 +154,42 @@ export const createV2Setup =
             return
           }
           events.track(sessionID)
-          // Everything recalled in this session so far, not only this turn's selection: the system
-          // prompt is rebuilt for every request, so a memory shown once would otherwise vanish after
-          // the first tool call while the selector keeps skipping it as already surfaced.
-          const recalled = events.remember(sessionID, await recall.takeRecalled(sessionID))
+
+          const rawMessages = Array.isArray(event.messages)
+            ? (event.messages as unknown as V2ContextMessage[])
+            : undefined
+          if (rawMessages) {
+            events.setRecentTools(sessionID, extractV2RecentTools(rawMessages))
+            recall.syncIgnoredFromHistory(sessionID, () => deriveV2IgnoredFromHistory(rawMessages))
+          }
+
           const ignored = recall.isIgnored(sessionID)
-          const text = buildMemorySystemPrompt(store, ignored ? "" : formatRecalledMemories(recalled), {
+          // Keep `system` byte-identical across the session / compaction epoch: MEMORY.md is frozen
+          // on first sight and recalled memories are pinned in `messages`, never mutated here.
+          const text = buildMemorySystemPrompt(store, undefined, {
             includeIndex: !ignored,
+            indexContent: ignored ? undefined : recall.getIndexSnapshot(sessionID),
           })
           event.system.push({ type: "text", text } as (typeof event.system)[number])
+
+          if (!rawMessages) return
+          if (ignored) {
+            stripV2RecallParts(rawMessages)
+            return
+          }
+
+          const tailAnchor = resolveV2TailAnchor(rawMessages)
+          const newlyRecalled = await recall.takeRecalled(sessionID)
+          if (newlyRecalled.length > 0 && tailAnchor) {
+            recall.pinRecalled(sessionID, tailAnchor, newlyRecalled)
+          }
+
+          const pins = recall.getPinnedRecalls<V2RecallAnchor>(sessionID)
+          if (pins.length === 0) return
+          const active = applyV2PinnedRecalls(rawMessages, pins)
+          if (active.size < pins.length) {
+            recall.prunePinnedRecalls(sessionID, (pin) => active.has(pin as never))
+          }
         }),
       )
     }

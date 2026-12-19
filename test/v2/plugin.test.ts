@@ -7,7 +7,7 @@ import { BASELINE_PROBE_AGENT } from "../../src/host/v2/agents.js"
 import { MAX_IGNORED_FORKS, V2SessionEvents } from "../../src/host/v2/events.js"
 import { FORK_METADATA_KEY } from "../../src/host/v2/fork.js"
 import { LOG_FILE } from "../../src/host/v2/log.js"
-import { AUTO_MEMORY_MARKER } from "../../src/prompt/systemPrompt.js"
+import { AUTO_MEMORY_MARKER, RECALLED_MEMORY_MARKER } from "../../src/prompt/systemPrompt.js"
 import { MemoryStore } from "../../src/store/MemoryStore.js"
 import { resolveMemoryRoot } from "../../src/store/paths.js"
 import { OwnedSessions } from "../../src/util/ownedSessions.js"
@@ -166,7 +166,7 @@ describe("V2 setup: hooks", () => {
     await cleanup()
   })
 
-  test("④ recall goes through generate.text with the selector prompt and recalls the chosen memory", async () => {
+  test("④ recall goes through generate.text and pins recalled memories in messages while keeping system cache-stable", async () => {
     const prompts: string[] = []
     const mock = makeV2Context({
       generate: (prompt) => {
@@ -182,33 +182,150 @@ describe("V2 setup: hooks", () => {
       content: "Blue-green, never on Friday afternoons",
     })
 
+    const msgText = (messages: ReadonlyArray<{ content?: readonly unknown[] }>): string =>
+      messages
+        .flatMap((m) => (m.content ?? []).map((p) => ((p as { text?: unknown }).text as string | undefined) ?? ""))
+        .join("\n")
+
+    const u1 = { id: "msg_1", role: "user", content: [{ type: "text", text: "how do we deploy?" }] }
     await runHook(mock, "prompt", { sessionID: "ses_r", messageID: "msg_1", prompt: { text: "how do we deploy?" } })
-    const event = { sessionID: "ses_r", system: [] as Array<{ text: string }> }
+    const event = { sessionID: "ses_r", system: [] as Array<{ text: string }>, messages: [u1] }
     await runHook(mock, "context", event)
     expect(prompts).toHaveLength(1)
     expect(prompts[0]).toContain("You are selecting memories")
     expect(prompts[0]).toContain("Query: how do we deploy?")
     expect(prompts[0]).toContain("selected_memories")
-    expect(event.system[0]?.text).toContain("Blue-green, never on Friday afternoons")
+    // Recalled memories live in `messages`, NEVER in `system`.
+    expect(event.system[0]?.text).not.toContain("Blue-green, never on Friday afternoons")
+    expect(msgText(event.messages)).toContain(RECALLED_MEMORY_MARKER)
+    expect(msgText(event.messages)).toContain("Blue-green, never on Friday afternoons")
 
-    // The next model request of the same turn (after a tool call) still sees it: V2 rebuilds the
-    // system prompt for every request.
-    const step = { sessionID: "ses_r", system: [] as Array<{ text: string }> }
+    // The next model request of the same turn (after a tool call) keeps `system` byte-identical
+    // and re-applies the pinned recall at `u1`.
+    const a1 = { id: "msg_a1", role: "assistant", content: [{ type: "tool-call", id: "tc1", name: "grep" }] }
+    const t1 = { id: "msg_t1", role: "tool", content: [{ type: "tool-result", id: "tc1", result: { type: "text" } }] }
+    const step = { sessionID: "ses_r", system: [] as Array<{ text: string }>, messages: [u1, a1, t1] }
     await runHook(mock, "context", step)
-    expect(step.system[0]?.text).toContain("Blue-green, never on Friday afternoons")
+    expect(step.system[0]?.text).toBe(event.system[0]?.text)
+    expect(msgText(step.messages.slice(0, 1))).toContain("Blue-green, never on Friday afternoons")
 
-    // The same memory is not selected twice in the session, but stays in the prompt.
+    // The same memory is not selected twice in the session, stays pinned at `u1`, and `system` stays frozen.
+    const u2 = { id: "msg_2", role: "user", content: [{ type: "text", text: "and the rollback?" }] }
     await runHook(mock, "prompt", { sessionID: "ses_r", messageID: "msg_2", prompt: { text: "and the rollback?" } })
-    const again = { sessionID: "ses_r", system: [] as Array<{ text: string }> }
+    const again = { sessionID: "ses_r", system: [] as Array<{ text: string }>, messages: [u1, a1, t1, u2] }
     await runHook(mock, "context", again)
     expect(prompts).toHaveLength(1)
-    expect(again.system[0]?.text).toContain("Blue-green, never on Friday afternoons")
+    expect(again.system[0]?.text).toBe(event.system[0]?.text)
+    expect(msgText(again.messages.slice(0, 1))).toContain("Blue-green, never on Friday afternoons")
 
-    // Once the user asks to ignore memory, recalled memories leave the prompt too.
+    // Once the user asks to ignore memory, recalled memories leave both `system` and `messages`.
+    const u3 = { id: "msg_3", role: "user", content: [{ type: "text", text: "ignore memory please" }] }
     await runHook(mock, "prompt", { sessionID: "ses_r", messageID: "msg_3", prompt: { text: "ignore memory please" } })
-    const ignored = { sessionID: "ses_r", system: [] as Array<{ text: string }> }
+    const ignored = { sessionID: "ses_r", system: [] as Array<{ text: string }>, messages: [u1, a1, t1, u2, u3] }
     await runHook(mock, "context", ignored)
-    expect(ignored.system[0]?.text).not.toContain("Blue-green, never on Friday afternoons")
+    expect(ignored.system[0]?.text).not.toContain("## MEMORY.md")
+    expect(msgText(ignored.messages)).not.toContain("Blue-green, never on Friday afternoons")
+    await cleanup()
+  })
+
+  test("④ V2 freezes MEMORY.md until compaction, skips synthetic prompts, pins slow recall at tail, and passes recentTools", async () => {
+    const prompts: string[] = []
+    let releaseSlow: (() => void) | undefined
+    let callNum = 0
+    const mock = makeV2Context({
+      options: { recall: { waitMs: 20 } },
+      generate: async (prompt) => {
+        prompts.push(prompt)
+        callNum += 1
+        if (callNum === 1) {
+          await new Promise<void>((resolve) => {
+            releaseSlow = resolve
+          })
+          return '{"selected_memories":["deploy.md"]}'
+        }
+        return '{"selected_memories":["ci.md"]}'
+      },
+    })
+    const { cleanup, claudeConfigDir } = await setupV2(mock)
+    const store = storeFor(mock.directory, claudeConfigDir)
+    seedMemory(store, { fileName: "deploy", name: "Deploy", description: "Deploy rules", content: "Blue-green" })
+    seedMemory(store, { fileName: "ci", name: "CI", description: "CI runner rules", content: "Use depot" })
+
+    const u1 = { id: "m1", role: "user", content: [{ type: "text", text: "how do we deploy?" }] }
+    await runHook(mock, "prompt", { sessionID: "ses_c", messageID: "m1", prompt: { text: "how do we deploy?" } })
+    const ctx1 = { sessionID: "ses_c", system: [] as Array<{ text: string }>, messages: [u1] }
+    await runHook(mock, "context", ctx1)
+    const sys1 = ctx1.system[0]?.text
+    expect(sys1).toContain("Deploy")
+    expect(ctx1.messages).toHaveLength(1)
+    expect(ctx1.messages[0]?.content).toHaveLength(1)
+
+    // Saving a new memory mid-session must NOT mutate `system`.
+    const save = mock.tools.find((t) => t.name === "memory_save") as unknown as {
+      execute: (input: unknown, ctx: { sessionID: string }) => Promise<unknown>
+    }
+    await save.execute(
+      { file_name: "fresh", name: "Fresh", description: "Added mid-session", type: "project", content: "Fresh" },
+      { sessionID: "ses_c" },
+    )
+
+    // Slow recall finishes before step 2: pins right after the tool result (not mutating u1 or system).
+    releaseSlow?.()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    const a1 = {
+      id: "a1",
+      role: "assistant",
+      content: [
+        { type: "tool-call", id: "tc_ok", name: "grep" },
+        { type: "tool-call", id: "tc_err", name: "bash" },
+      ],
+    }
+    const t1 = {
+      id: "t1",
+      role: "tool",
+      content: [
+        { type: "tool-result", id: "tc_ok", result: { type: "text", value: "ok" } },
+        { type: "tool-result", id: "tc_err", result: { type: "error", value: "boom" } },
+      ],
+    }
+    const ctx2 = { sessionID: "ses_c", system: [] as Array<{ text: string }>, messages: [u1, a1, t1] }
+    await runHook(mock, "context", ctx2)
+    expect(ctx2.system[0]?.text).toBe(sys1)
+    expect(ctx2.system[0]?.text).not.toContain("Fresh")
+    expect(ctx2.messages).toHaveLength(4)
+    expect(ctx2.messages[0]?.content).toHaveLength(1)
+    expect(ctx2.messages[3]?.role).toBe("user")
+    expect(((ctx2.messages[3]?.content as Array<{ text?: string }> | undefined) ?? [])[0]?.text).toContain("Blue-green")
+
+    // Synthetic prompt is skipped.
+    await runHook(mock, "prompt", {
+      sessionID: "ses_c",
+      messageID: "m_syn",
+      metadata: { synthetic: true },
+      prompt: { text: "Background subagent finished CI run" },
+    })
+    expect(prompts).toHaveLength(1)
+
+    // Turn 2 receives `Recently used tools: grep` (excluding errored `bash`) and skips `Fresh` (already saved).
+    const u2 = { id: "m2", role: "user", content: [{ type: "text", text: "how does CI run?" }] }
+    await runHook(mock, "prompt", { sessionID: "ses_c", messageID: "m2", prompt: { text: "how does CI run?" } })
+    const ctx3 = { sessionID: "ses_c", system: [] as Array<{ text: string }>, messages: [u1, a1, t1, u2] }
+    await runHook(mock, "context", ctx3)
+    expect(prompts).toHaveLength(2)
+    expect(prompts[1]).toContain("Recently used tools: grep")
+    expect(prompts[1]).not.toContain("bash")
+    expect(prompts[1]).not.toContain("fresh.md")
+
+    // Compaction refreshes MEMORY.md snapshot on the next context call.
+    mock.emit({ type: "session.compaction.ended", data: { sessionID: "ses_c" } })
+    let refreshed = false
+    for (let i = 0; i < 20 && !refreshed; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      const probe = { sessionID: "ses_c", system: [] as Array<{ text: string }>, messages: [] as unknown[] }
+      await runHook(mock, "context", probe)
+      refreshed = probe.system[0]?.text.includes("Fresh") === true
+    }
+    expect(refreshed).toBe(true)
     await cleanup()
   })
 
@@ -217,11 +334,16 @@ describe("V2 setup: hooks", () => {
     const { cleanup, claudeConfigDir } = await setupV2(mock)
     seedMemory(storeFor(mock.directory, claudeConfigDir), { fileName: "deploy", content: "SECRET-DEPLOY-NOTE" })
     await runHook(mock, "prompt", { sessionID: "ses_r", messageID: "msg_1", prompt: { text: "how do we deploy?" } })
-    const event = { sessionID: "ses_r", system: [] as Array<{ text: string }> }
+    const event = {
+      sessionID: "ses_r",
+      system: [] as Array<{ text: string }>,
+      messages: [{ id: "msg_1", role: "user", content: [{ type: "text", text: "how do we deploy?" }] }],
+    }
     await runHook(mock, "context", event)
     expect(mock.methods()).toContain("generate.text")
     expect(event.system[0]?.text).not.toContain("SECRET-DEPLOY-NOTE")
     expect(event.system[0]?.text).not.toContain("Recalled Memories")
+    expect(event.messages[0]?.content).toHaveLength(1)
     await cleanup()
   })
 })
@@ -624,11 +746,17 @@ describe("V2 setup: fork isolation (#61)", () => {
       messageID: "msg_real",
       prompt: { text: "how does deploy work?" },
     })
-    const userCtx = { sessionID: "ses_real", agent: "build", system: [] as Array<{ text: string }> }
+    const userCtx = {
+      sessionID: "ses_real",
+      agent: "build",
+      system: [] as Array<{ text: string }>,
+      messages: [{ id: "msg_real", role: "user", content: [{ type: "text", text: "how does deploy work?" }] }],
+    }
     await runHook(mock, "context", userCtx)
     expect(userCtx.system).toHaveLength(1)
     expect(userCtx.system[0]?.text.startsWith(AUTO_MEMORY_MARKER)).toBe(true)
-    expect(userCtx.system[0]?.text).toContain("REAL-USER-RECALL-WORKS")
+    expect(userCtx.system[0]?.text).not.toContain("REAL-USER-RECALL-WORKS")
+    expect((userCtx.messages[0]?.content ?? []).map((p) => p.text).join("\n")).toContain("REAL-USER-RECALL-WORKS")
 
     mock.emit(execution("succeeded", "ses_real"))
     await waitFor(() => state.getSession("ses_real")?.lastExtractedMessageID === conversation[1]?.id)
