@@ -334,9 +334,11 @@ export async function runTool(
 }
 
 export async function messagesTransform(hooks: Hooks, messages: ChatMessage[]): Promise<ChatMessage[]> {
-  const output = { messages }
-  await hooks["experimental.chat.messages.transform"]?.({}, output)
-  return output.messages
+  // Mirror OpenCode V1's host contract: `{ messages: copy }` is an ephemeral wrapper and the host
+  // keeps reading `copy` directly, so plugins must mutate the array in place via `.splice(...)`.
+  const copy = [...messages]
+  await hooks["experimental.chat.messages.transform"]?.({}, { messages: copy })
+  return copy
 }
 
 export async function systemTransform(hooks: Hooks, sessionID: string | undefined): Promise<string> {

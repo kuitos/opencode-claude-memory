@@ -280,6 +280,28 @@ describe("recall prefetch end to end", () => {
     const sysAfterCompact = await systemTransform(hooks, "ses_cache")
     expect(sysAfterCompact).toContain("Deploy Rules")
   })
+
+  test("skips messages.transform during V1 compaction summarizer so compaction neither triggers recall nor absorbs recall blocks", async () => {
+    const { client, calls } = makeSelectorClient([["database_rules.md"], ["database_rules.md"]])
+    const hooks = await makePlugin({ client })
+    await runTool(hooks, "memory_save", DB_MEMORY)
+
+    const u1 = userMessage("First historical question about databases", "ses_cmp", { id: "u1" })
+    const u2 = userMessage("Second latest question about databases", "ses_cmp", { id: "u2" })
+    const firstTurn = await messagesTransform(hooks, [u1, u2])
+    expect(recallParts(firstTurn)).toHaveLength(1)
+    expect(calls.filter((c) => c.method === "prompt")).toHaveLength(1)
+
+    // OpenCode V1 fires `experimental.session.compacting` immediately before calling
+    // `experimental.chat.messages.transform` with the compacted head slice `[u1]`.
+    await hooks["experimental.session.compacting"]?.(
+      { sessionID: "ses_cmp" } as never,
+      { context: [], prompt: undefined } as never,
+    )
+    const compactInput = await messagesTransform(hooks, [u1])
+    expect(recallParts(compactInput)).toEqual([])
+    expect(calls.filter((c) => c.method === "prompt")).toHaveLength(1)
+  })
 })
 
 describe("instance isolation", () => {

@@ -44,6 +44,10 @@ export const createMemoryPlugin =
         extraction.onEvent(event)
       },
 
+      "experimental.session.compacting": async ({ sessionID }) => {
+        recall.onSessionCompacting(sessionID)
+      },
+
       "experimental.chat.messages.transform": async (_input, output) => {
         await recall.onMessagesTransform(output)
       },
@@ -54,9 +58,9 @@ export const createMemoryPlugin =
         // Keep `system` byte-identical across the session / compaction epoch: MEMORY.md is frozen
         // on first sight and per-turn recalled memories are injected into `messages`, never here.
         output.system.push(
-          buildMemorySystemPrompt(store, undefined, {
+          buildMemorySystemPrompt(store, {
             includeIndex: !ignored,
-            indexContent: ignored ? undefined : recall.getIndexSnapshot(sessionID),
+            indexSection: ignored ? undefined : recall.getIndexSection(sessionID),
           }),
         )
       },

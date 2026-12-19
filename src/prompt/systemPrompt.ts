@@ -24,14 +24,24 @@ export const RECALLED_MEMORIES_HEADING = "## Recalled Memories"
 
 export type BuildMemorySystemPromptOptions = {
   includeIndex?: boolean
-  // Frozen MEMORY.md snapshot for the current session / compaction epoch. When omitted, reads
-  // `store.readIndex()` live.
-  indexContent?: string
+  // Pre-rendered, truncated `## MEMORY.md` section cached per session / compaction epoch so
+  // live MEMORY.md edits do not mutate `system` mid-session or re-truncate on every request.
+  indexSection?: string
+}
+
+export function formatIndexSection(indexContent: string, readOnly = false): string {
+  if (indexContent.trim()) {
+    const { content: truncated } = truncateEntrypoint(indexContent)
+    return `## ${ENTRYPOINT_NAME}\n\n${truncated}`
+  }
+  const empty = readOnly
+    ? `${ENTRYPOINT_NAME} is currently empty.`
+    : `Your ${ENTRYPOINT_NAME} is currently empty. When you save new memories, they will appear here.`
+  return `## ${ENTRYPOINT_NAME}\n\n${empty}`
 }
 
 export function buildMemorySystemPrompt(
   store: Pick<MemoryStore, "memoryDir" | "projectDir" | "readIndex"> & { readOnly?: boolean },
-  recalledMemoriesSection?: string,
   options: BuildMemorySystemPromptOptions = {},
 ): string {
   const includeIndex = options.includeIndex ?? true
@@ -97,23 +107,7 @@ export function buildMemorySystemPrompt(
       ]
 
   if (includeIndex) {
-    const indexContent = options.indexContent ?? store.readIndex()
-    if (indexContent.trim()) {
-      const { content: truncated } = truncateEntrypoint(indexContent)
-      lines.push(`## ${ENTRYPOINT_NAME}`, "", truncated)
-    } else {
-      lines.push(
-        `## ${ENTRYPOINT_NAME}`,
-        "",
-        store.readOnly
-          ? `${ENTRYPOINT_NAME} is currently empty.`
-          : `Your ${ENTRYPOINT_NAME} is currently empty. When you save new memories, they will appear here.`,
-      )
-    }
-  }
-
-  if (recalledMemoriesSection?.trim()) {
-    lines.push("", recalledMemoriesSection)
+    lines.push(options.indexSection ?? formatIndexSection(store.readIndex(), Boolean(store.readOnly)))
   }
 
   return lines.join("\n")

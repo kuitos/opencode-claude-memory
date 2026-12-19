@@ -1,8 +1,7 @@
 // Pure helpers over V2 `session.hook("context")` messages (`@opencode/ai` Message shape, structurally
 // typed so no runtime SDK import is needed).
-import { RECALLED_MEMORY_MARKER } from "../../prompt/systemPrompt.js"
-import type { PinnedRecall } from "../../recall/RecallCoordinator.js"
-import { deriveIgnoredFromQueries, extractSurfacedMemoryKeys } from "../../recall/turn.js"
+import { isRecalledReminderText, type MessageAdapter } from "../../recall/messages.js"
+import { deriveIgnoredFromQueries } from "../../recall/turn.js"
 
 export type V2ContentPart = {
   type?: unknown
@@ -16,14 +15,13 @@ export type V2ContextMessage = {
   id?: unknown
   role?: unknown
   content?: unknown
+  metadata?: unknown
 }
 
-export type V2RecallAnchor = {
-  kind: "user-part" | "after-message"
-  messageID?: string
+export type V2UserTurn = {
+  id: string
+  query: string
   index: number
-  role: string
-  fingerprint: string
 }
 
 function roleOf(message: V2ContextMessage): string {
@@ -38,12 +36,17 @@ function contentParts(message: V2ContextMessage): V2ContentPart[] {
   return Array.isArray(message.content) ? (message.content as V2ContentPart[]) : []
 }
 
+function isSyntheticMessage(message: V2ContextMessage): boolean {
+  const meta = message.metadata
+  return Boolean(meta && typeof meta === "object" && (meta as { synthetic?: unknown }).synthetic === true)
+}
+
 function isRecallPart(part: V2ContentPart): boolean {
-  return part.type === "text" && typeof part.text === "string" && part.text.includes(RECALLED_MEMORY_MARKER)
+  return part.type === "text" && typeof part.text === "string" && isRecalledReminderText(part.text)
 }
 
 function extractRealUserText(message: V2ContextMessage): string | undefined {
-  if (roleOf(message) !== "user") return undefined
+  if (roleOf(message) !== "user" || isSyntheticMessage(message)) return undefined
   const text = contentParts(message)
     .filter((part) => part.type === "text" && typeof part.text === "string" && !isRecallPart(part))
     .map((part) => part.text as string)
@@ -69,6 +72,23 @@ function fingerprintMessage(message: V2ContextMessage): string {
   return bits.join("|")
 }
 
+// Locates the latest genuine user turn in `event.messages` that was admitted via
+// `session.hook("prompt")` (skipping `session.synthetic` and `metadata.synthetic` turns).
+export function getLastV2UserTurn(
+  messages: readonly V2ContextMessage[],
+  matchPrompt: (id: string | undefined, text: string) => string | undefined,
+): V2UserTurn | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]
+    if (!message || roleOf(message) !== "user") continue
+    const query = extractRealUserText(message)
+    if (query === undefined) continue
+    const matchedID = matchPrompt(idOf(message), query)
+    if (matchedID !== undefined) return { id: matchedID, query, index: i }
+  }
+  return undefined
+}
+
 // Replays real user messages to rebuild the session's ignore-memory preference (e.g. after a
 // process restart mid-conversation).
 export function deriveV2IgnoredFromHistory(messages: readonly V2ContextMessage[]): boolean {
@@ -77,20 +97,10 @@ export function deriveV2IgnoredFromHistory(messages: readonly V2ContextMessage[]
   )
 }
 
-export function collectV2SurfacedMemoryKeys(messages: readonly V2ContextMessage[]): Set<string> {
-  const keys = new Set<string>()
-  for (const message of messages) {
-    if (roleOf(message) !== "user") continue
-    for (const part of contentParts(message)) {
-      if (!isRecallPart(part)) continue
-      for (const key of extractSurfacedMemoryKeys(part.text as string)) keys.add(key)
-    }
-  }
-  return keys
-}
-
 // Tools that completed without error since the previous real user turn boundary — matches Claude
-// Code's `collectRecentSuccessfulTools()`. Any tool that errored in that window is excluded.
+// Code's `collectRecentSuccessfulTools()`. Runs inside `session.hook("context")` when the current
+// user turn is already in `messages`, so scanning between the previous real user message and the
+// end covers exactly the just-finished turn.
 export function extractV2RecentTools(messages: readonly V2ContextMessage[]): string[] {
   let lastRealUser = -1
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -159,90 +169,24 @@ export function stripV2RecallParts(messages: V2ContextMessage[]): void {
   }
 }
 
-export function resolveV2TailAnchor(messages: readonly V2ContextMessage[]): V2RecallAnchor | undefined {
-  if (messages.length === 0) return undefined
-  const index = messages.length - 1
-  const tail = messages[index]
-  if (!tail) return undefined
-  const role = roleOf(tail)
-  return {
-    kind: role === "user" ? "user-part" : "after-message",
-    messageID: idOf(tail),
-    index,
-    role,
-    fingerprint: fingerprintMessage(tail),
-  }
-}
-
-function locateV2Anchor(messages: readonly V2ContextMessage[], anchor: V2RecallAnchor): number {
-  if (anchor.messageID) {
-    const idx = messages.findIndex((m) => idOf(m) === anchor.messageID)
-    return idx >= 0 ? idx : -1
-  }
-  const candidate = messages[anchor.index]
-  if (!candidate) return -1
-  if (roleOf(candidate) !== anchor.role) return -1
-  if (fingerprintMessage(candidate) !== anchor.fingerprint) return -1
-  return anchor.index
-}
-
-function hasTextContent(messages: readonly V2ContextMessage[], text: string): boolean {
-  for (const message of messages) {
+export const V2_MESSAGE_ADAPTER: MessageAdapter<V2ContextMessage> = {
+  roleOf,
+  idOf,
+  textsOf(message) {
+    const texts: string[] = []
     for (const part of contentParts(message)) {
-      if (part.type === "text" && part.text === text) return true
+      if (part.type === "text" && typeof part.text === "string") texts.push(part.text)
     }
-  }
-  return false
-}
-
-// Re-applies pinned recall blocks onto `event.messages` in place at their chronological anchor
-// positions. Replaces modified user message entries with shallow copies so original `content`
-// arrays are not mutated in place. Returns the set of pins whose anchor still exists.
-export function applyV2PinnedRecalls(
-  messages: V2ContextMessage[],
-  pins: readonly PinnedRecall<V2RecallAnchor>[],
-): Set<PinnedRecall<V2RecallAnchor>> {
-  const active = new Set<PinnedRecall<V2RecallAnchor>>()
-  if (pins.length === 0) return active
-
-  const userPartsByIndex = new Map<number, PinnedRecall<V2RecallAnchor>[]>()
-  const afterByIndex = new Map<number, PinnedRecall<V2RecallAnchor>[]>()
-
-  for (const pin of pins) {
-    const idx = locateV2Anchor(messages, pin.anchor)
-    if (idx < 0) continue
-    active.add(pin)
-    if (hasTextContent(messages, pin.text)) continue
-    const bucket = pin.anchor.kind === "user-part" ? userPartsByIndex : afterByIndex
-    const list = bucket.get(idx)
-    if (list) list.push(pin)
-    else bucket.set(idx, [pin])
-  }
-
-  if (userPartsByIndex.size === 0 && afterByIndex.size === 0) return active
-
-  const rebuilt: V2ContextMessage[] = []
-  for (let i = 0; i < messages.length; i++) {
-    const original = messages[i]
-    if (!original) continue
-    const userPins = userPartsByIndex.get(i)
-    if (userPins && userPins.length > 0) {
-      rebuilt.push({
-        ...original,
-        content: [...contentParts(original), ...userPins.map((pin) => ({ type: "text", text: pin.text }))],
-      })
-    } else {
-      rebuilt.push(original)
+    return texts
+  },
+  fingerprintOf: fingerprintMessage,
+  appendUserText(message, text) {
+    return {
+      ...message,
+      content: [...contentParts(message), { type: "text", text }],
     }
-
-    const afterPins = afterByIndex.get(i)
-    if (afterPins && afterPins.length > 0) {
-      for (const pin of afterPins) {
-        rebuilt.push({ role: "user", content: [{ type: "text", text: pin.text }] })
-      }
-    }
-  }
-
-  messages.splice(0, messages.length, ...rebuilt)
-  return active
+  },
+  makeUserMessage(text) {
+    return { role: "user", content: [{ type: "text", text }] }
+  },
 }

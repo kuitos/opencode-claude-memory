@@ -3,7 +3,8 @@
 // The host adapter translates its events into onSessionIdle / onSessionStatus / onSessionDeleted.
 import type { MemoryConfig } from "../config.js"
 import { type MemoryHost, SDK_READ_TIMEOUT_MS, type SessionSummary, type TranscriptMessage } from "../host/types.js"
-import { AUTO_MEMORY_MARKER, RECALLED_MEMORY_MARKER } from "../prompt/systemPrompt.js"
+import { AUTO_MEMORY_MARKER } from "../prompt/systemPrompt.js"
+import { isRecalledReminderText } from "../recall/messages.js"
 import type { MemoryStore } from "../store/MemoryStore.js"
 import { formatMemoryManifest } from "../store/scan.js"
 import { findLegacyShellHooks } from "../util/legacyShellHook.js"
@@ -64,20 +65,23 @@ export function trimIncompleteTail<M extends TranscriptMessage>(messages: readon
   return messages.slice(0, end)
 }
 
-function isPluginMemoryText(text: string): boolean {
-  return text.includes(RECALLED_MEMORY_MARKER) || text.trimStart().startsWith(AUTO_MEMORY_MARKER)
+function isPluginMemoryText(role: string, text: string): boolean {
+  if (isRecalledReminderText(text)) return true
+  return role === "system" && text.trimStart().startsWith(AUTO_MEMORY_MARKER)
 }
 
 export function hasExtractableUserMessage(messages: readonly TranscriptMessage[]): boolean {
   return messages.some((message) => {
-    if (roleOf(message) !== "user" || !Array.isArray(message.parts)) return false
+    const role = roleOf(message)
+    if (role !== "user" || !Array.isArray(message.parts)) return false
     return message.parts.some(
       (p) =>
         p.type === "text" &&
         typeof p.text === "string" &&
         p.text.trim().length > 0 &&
         !p.synthetic &&
-        !isPluginMemoryText(p.text),
+        !p.ignored &&
+        !isPluginMemoryText(role, p.text),
     )
   })
 }
@@ -88,7 +92,13 @@ export function buildConversationForExtraction(messages: readonly TranscriptMess
     const role = roleOf(message)
     if (!role || !Array.isArray(message.parts)) continue
     for (const p of message.parts) {
-      if (p.type === "text" && typeof p.text === "string" && !p.synthetic && !isPluginMemoryText(p.text)) {
+      if (
+        p.type === "text" &&
+        typeof p.text === "string" &&
+        !p.synthetic &&
+        !p.ignored &&
+        !isPluginMemoryText(role, p.text)
+      ) {
         lines.push(`### ${role === "user" ? "User" : "Assistant"}\n${p.text}`)
       } else if (p.type === "tool" && p.tool && p.state?.status === "completed" && typeof p.state.output === "string") {
         const out = p.state.output.length > 300 ? `${p.state.output.slice(0, 300)}…` : p.state.output

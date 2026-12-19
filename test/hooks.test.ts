@@ -17,16 +17,18 @@ import { AUTO_MEMORY_MARKER, RECALLED_MEMORY_MARKER } from "../src/prompt/system
 import { message, textPart, toolPart, userMessage } from "./helpers/index.js"
 
 describe("messages helpers", () => {
-  test("extractUserQuery joins text parts and ignores synthetic, ignored, and recall parts", () => {
+  test("extractUserQuery joins text parts and ignores synthetic, ignored, and exact recall envelopes", () => {
+    const recallEnvelope = `<system-reminder>\n${RECALLED_MEMORY_MARKER}\n## Recalled Memories\n\n### A (user)\nbody\n</system-reminder>`
     const msg = message("user", [
       textPart("first"),
       toolPart("grep"),
       { ...textPart("synthetic reminder"), synthetic: true } as never,
       { ...textPart("ignored text"), ignored: true } as never,
-      textPart(`<system-reminder>\n${RECALLED_MEMORY_MARKER}\n## Recalled Memories\n</system-reminder>`),
+      textPart(recallEnvelope),
+      textPart(`What does ${RECALLED_MEMORY_MARKER} mean?`),
       textPart("second"),
     ])
-    expect(extractUserQuery(msg)).toBe("first\nsecond")
+    expect(extractUserQuery(msg)).toBe(`first\nWhat does ${RECALLED_MEMORY_MARKER} mean?\nsecond`)
     expect(extractUserQuery(message("user", []))).toBeUndefined()
   })
 
@@ -65,12 +67,14 @@ describe("messages helpers", () => {
     expect(extractSurfacedMemoryKeys("no section").size).toBe(0)
   })
 
-  test("collectSurfacedMemoryKeys reads system prompts and marked user recall blocks only", () => {
+  test("collectSurfacedMemoryKeys reads system prompts and exact recall envelopes on user messages only", () => {
     const recalled = "## Recalled Memories\n\n### A (user)\n"
-    const marked = `<system-reminder>\n${RECALLED_MEMORY_MARKER}\n## Recalled Memories\n\n### B (feedback)\n</system-reminder>`
+    const marked = `<system-reminder>\n${RECALLED_MEMORY_MARKER}\n## Recalled Memories\n\n### B (feedback)\nbody\n</system-reminder>`
+    const quotedMarker = `Explain ${RECALLED_MEMORY_MARKER}\n## Recalled Memories\n\n### C (user)\n`
     const messages = [
       message("system", [textPart(recalled)]),
       message("user", [textPart(recalled)]),
+      message("user", [textPart(quotedMarker)]),
       message("user", [textPart(marked)]),
     ]
     expect([...collectSurfacedMemoryKeys(messages)]).toEqual(["A|user", "B|feedback"])
@@ -124,22 +128,22 @@ describe("ignore helpers", () => {
     expect(isAutoMemoryPart(toolPart("grep"))).toBe(false)
   })
 
-  test("stripAutoMemoryParts removes system segments and injected user recall parts", () => {
+  test("stripAutoMemoryParts removes system segments and exact recall envelopes while preserving user prose quoting markers", () => {
+    const recallEnvelope = `<system-reminder>\n${RECALLED_MEMORY_MARKER}\n## Recalled Memories\n\n### A (user)\nbody\n</system-reminder>`
     const messages = [
       message("system", [textPart(`${AUTO_MEMORY_MARKER}\n# Auto Memory`)]),
       message("system", [textPart("other system"), textPart(`${AUTO_MEMORY_MARKER}\n# Auto Memory`)]),
-      message("user", [
-        textPart("hi"),
-        textPart(`<system-reminder>\n${RECALLED_MEMORY_MARKER}\n## Recalled Memories\n</system-reminder>`),
-      ]),
-      message("user", [
-        textPart(`<system-reminder>\n${RECALLED_MEMORY_MARKER}\n## Recalled Memories\n</system-reminder>`),
-      ]),
+      message("user", [textPart("hi"), textPart(recallEnvelope)]),
+      message("user", [textPart(`Explain ${RECALLED_MEMORY_MARKER} and ${AUTO_MEMORY_MARKER}`)]),
+      message("user", [textPart(recallEnvelope)]),
     ]
     const stripped = stripAutoMemoryParts(messages)
-    expect(stripped).toHaveLength(2)
+    expect(stripped).toHaveLength(3)
     expect(stripped[0]?.parts).toHaveLength(1)
     expect(stripped[1]?.parts).toHaveLength(1)
     expect((stripped[1]?.parts[0] as { text?: string } | undefined)?.text).toBe("hi")
+    expect((stripped[2]?.parts[0] as { text?: string } | undefined)?.text).toBe(
+      `Explain ${RECALLED_MEMORY_MARKER} and ${AUTO_MEMORY_MARKER}`,
+    )
   })
 })

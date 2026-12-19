@@ -1,19 +1,19 @@
-// Per-session recall state: which memories were already surfaced, the frozen MEMORY.md index
-// snapshot for the current compaction epoch, pinned message-tail recall blocks, whether the user
+// Per-session recall state: which memories were already surfaced, the frozen rendered MEMORY.md
+// section for the current compaction epoch, pinned message-tail recall blocks, whether the user
 // asked to ignore memory, and the in-flight selector prefetch for the current turn. One instance
 // per plugin instance.
 //
 // Two kinds of state live here with different lifetimes: the turn/epoch cache (prefetch, turn id,
-// index snapshot, pinned recalls, read keys) is evicted after SESSION_STATE_TTL_MS so a
-// long-running `serve` does not leak; the user's "ignore memory" instruction is a session
-// preference and lasts until the session is removed or an explicit resume. Eviction never clears
-// it, and a session seen for the first time derives it from the conversation history so a restart
-// does not silently bring memory back.
+// index section, pinned recalls, read/saved files) of *other* idle sessions is evicted after
+// SESSION_STATE_TTL_MS or beyond MAX_TRACKED_SESSIONS (LRU) so a long-running `serve` does not
+// leak, while an active session resuming after a pause is touched first and never self-evicted;
+// the user's "ignore memory" instruction is a session preference and lasts until the session is
+// removed or an explicit resume.
 //
 // The host adapter turns its own hook payloads into a `RecallTurn` (src/host/<version>/).
 import type { MemoryConfig } from "../config.js"
 import type { MemoryHost } from "../host/types.js"
-import type { MemoryType } from "../store/frontmatter.js"
+import { formatIndexSection } from "../prompt/systemPrompt.js"
 import type { MemoryStore } from "../store/MemoryStore.js"
 import { surfaceKey } from "../store/scan.js"
 import type { Logger } from "../util/log.js"
@@ -25,19 +25,22 @@ import {
   recallSelectedMemories,
   utf8ByteLength,
 } from "./format.js"
+import type { RecallAnchor } from "./messages.js"
 import { selectRelevantMemories } from "./selector.js"
 import { detectIgnoreMemory, detectResumeMemory } from "./turn.js"
 
 export const SESSION_STATE_TTL_MS = 60 * 60 * 1000
+export const MAX_TRACKED_SESSIONS = 200
 export const SELECTOR_GRACE_MS = 60_000
 
 // A recall injection pinned to a chronological position in `messages`. The rendered text (including
 // its age/staleness warning) is frozen at creation time so prior turns stay byte-identical for
-// prompt caching.
-export type PinnedRecall<Anchor = unknown> = {
-  anchor: Anchor
+// prompt caching. `files` stores canonical relative filenames (e.g. `team/rules.md`) so memories
+// with the same basename in different subdirectories never collide.
+export type PinnedRecall = {
+  anchor: RecallAnchor
   text: string
-  keys: readonly string[]
+  files: readonly string[]
   bytes: number
 }
 
@@ -52,12 +55,11 @@ type Prefetch = {
 type SessionState = {
   updatedAt: number
   ignored: boolean
-  historyChecked: boolean
   turnID?: string
   prefetch?: Prefetch
-  indexSnapshot?: string
+  indexSection?: string
   pinnedRecalls: PinnedRecall[]
-  readKeys: Set<string>
+  surfacedFiles: Set<string>
 }
 
 // One user turn as seen by a host hook. The lazy fields are only evaluated when they are needed
@@ -67,12 +69,10 @@ export type RecallTurn = {
   // Stable for every model call of the same user turn (tool loops), so recall runs once per turn.
   turnID: string
   query: string | undefined
-  // Whether the conversation so far left memory ignored (first sight of a session only). Omit when
-  // the hook has no access to message history (e.g. V2's prompt hook) so a later context hook can
-  // still replay history via `syncIgnoredFromHistory`.
-  ignoredInHistory?: () => boolean
-  // Keys (`surfaceKey`) of memories already shown in this session (e.g. from prior messages).
-  surfaced: () => ReadonlySet<string>
+  // Whether the conversation so far left memory ignored (first sight of a session only).
+  ignoredInHistory: () => boolean
+  // Optional legacy `surfaceKey` (`name|type`) or canonical filenames already shown in history.
+  surfaced?: () => ReadonlySet<string>
   recentTools: () => readonly string[]
 }
 
@@ -94,49 +94,34 @@ function isUsefulRecallQuery(query: string | undefined): query is string {
   return /[㐀-鿿]/.test(trimmed) && trimmed.length >= 4
 }
 
-function recalledKey(memory: Pick<RecalledMemory, "name" | "type">): string {
-  return surfaceKey({ name: memory.name, type: memory.type as MemoryType })
-}
-
 export class RecallCoordinator {
   private readonly sessions = new Map<string, SessionState>()
-  private warnedMissingSessionID = false
   private readonly now: () => number
 
   constructor(protected readonly deps: RecallCoordinatorDeps) {
     this.now = deps.now ?? Date.now
   }
 
-  private getOrCreateState(sessionID: string, now: number): SessionState {
+  // Touches the active session FIRST (refreshing its timestamp and LRU position) and then evicts
+  // *other* sessions that are stale or exceed MAX_TRACKED_SESSIONS, so an active session resuming
+  // after a long pause never self-evicts its frozen index snapshot or pinned recall blocks.
+  private touchSession(sessionID: string, now: number, initialIgnored?: () => boolean): SessionState {
     let state = this.sessions.get(sessionID)
-    if (!state) {
-      state = {
-        updatedAt: now,
-        ignored: false,
-        historyChecked: false,
-        pinnedRecalls: [],
-        readKeys: new Set(),
-      }
+    if (state) {
+      state.updatedAt = now
+      this.sessions.delete(sessionID)
       this.sessions.set(sessionID, state)
     } else {
-      state.updatedAt = now
+      state = {
+        updatedAt: now,
+        ignored: initialIgnored ? initialIgnored() : false,
+        pinnedRecalls: [],
+        surfacedFiles: new Set(),
+      }
+      this.sessions.set(sessionID, state)
     }
+    this.evictStale(now, sessionID)
     return state
-  }
-
-  // Rebuilds `ignored` from conversation history when a session is first observed without a prior
-  // `onTurn` call (for instance on V2 when a process restarts mid-conversation).
-  syncIgnoredFromHistory(sessionID: string, ignoredInHistory: () => boolean): boolean {
-    if (this.deps.owned.has(sessionID)) return false
-    const now = this.now()
-    this.evictStale(now)
-    const state = this.getOrCreateState(sessionID, now)
-    if (!state.historyChecked) {
-      state.ignored = ignoredInHistory()
-      state.historyChecked = true
-      if (state.ignored) state.prefetch = undefined
-    }
-    return state.ignored
   }
 
   // Derives the turn state and starts the selector prefetch. Returns whether memory is ignored for
@@ -145,27 +130,19 @@ export class RecallCoordinator {
     const { sessionID } = turn
     if (this.deps.owned.has(sessionID)) return { ignored: false }
 
-    const now = this.now()
-    this.evictStale(now)
-    const state = this.getOrCreateState(sessionID, now)
-    if (!state.historyChecked && turn.ignoredInHistory) {
+    const state = this.touchSession(sessionID, this.now(), turn.ignoredInHistory)
+    if (state.turnID === undefined && !state.ignored) {
       state.ignored = turn.ignoredInHistory()
-      state.historyChecked = true
     }
 
     if (state.turnID !== turn.turnID) {
       if (detectIgnoreMemory(turn.query)) {
         state.ignored = true
-        state.historyChecked = true
         state.prefetch = undefined
       } else if (state.ignored && detectResumeMemory(turn.query)) {
         state.ignored = false
-        state.historyChecked = true
-        // Resuming memory intentionally starts a fresh index snapshot on the next request.
-        state.indexSnapshot = undefined
-      } else if (detectResumeMemory(turn.query)) {
-        state.ignored = false
-        state.historyChecked = true
+        // Resuming memory intentionally refreshes the frozen MEMORY.md section on the next call.
+        state.indexSection = undefined
       }
       state.turnID = turn.turnID
       state.prefetch = state.ignored ? undefined : this.startPrefetch(turn, state)
@@ -174,16 +151,9 @@ export class RecallCoordinator {
   }
 
   // Waits for the prefetch (bounded by `recall.waitMs` on the first call of a turn, zero-wait on
-  // subsequent steps) and hands the result over exactly once. On timeout the prefetch keeps running
-  // for the next model call; any memories already surfaced or read in the meantime are filtered out.
-  async takeRecalled(sessionID: string | undefined): Promise<RecalledMemory[]> {
-    if (!sessionID) {
-      if (!this.warnedMissingSessionID) {
-        this.warnedMissingSessionID = true
-        this.deps.log("warn", "system.transform received no sessionID; memory recall is disabled for this call")
-      }
-      return []
-    }
+  // subsequent steps) and hands the result over at most once. Verifies after `await` that the
+  // session was not compacted, replaced, deleted, or moved to a new turn while waiting.
+  async takeRecalled(sessionID: string): Promise<RecalledMemory[]> {
     const state = this.sessions.get(sessionID)
     const prefetch = state?.prefetch
     if (!state || state.ignored || !prefetch || prefetch.consumed) return []
@@ -203,37 +173,39 @@ export class RecallCoordinator {
       return []
     }
 
-    if (prefetch.consumed || state.ignored) return []
+    // Re-validate identity after `await`: compaction, deletion, turn change, or ignore-memory
+    // during the wait invalidates this prefetch so stale memories are never committed.
+    if (this.sessions.get(sessionID) !== state || state.prefetch !== prefetch || prefetch.consumed || state.ignored) {
+      return []
+    }
     prefetch.consumed = true
-    const known = this.knownSurfacedKeys(state)
-    return result.filter((memory) => !known.has(recalledKey(memory)))
+    const known = this.knownSurfacedFiles(state)
+    return result.filter((memory) => !known.has(memory.fileName))
   }
 
-  // Freezes a newly settled recall batch once and pins it to its anchor in `messages`.
-  pinRecalled<Anchor>(
-    sessionID: string,
-    anchor: Anchor,
-    memories: readonly RecalledMemory[],
-  ): PinnedRecall<Anchor> | undefined {
-    if (memories.length === 0) return undefined
+  // Consumes any ready recall batch for this turn and atomically freezes + pins it to `anchor`.
+  async consumeAndPin(sessionID: string, anchor: RecallAnchor | undefined): Promise<PinnedRecall | undefined> {
+    if (!anchor) return undefined
+    const recalled = await this.takeRecalled(sessionID)
+    if (recalled.length === 0) return undefined
     const state = this.sessions.get(sessionID)
     if (!state || state.ignored) return undefined
-    const text = formatRecalledReminder(memories)
+    const text = formatRecalledReminder(recalled)
     if (!text) return undefined
-    const pin: PinnedRecall<Anchor> = {
+    const pin: PinnedRecall = {
       anchor,
       text,
-      keys: memories.map(recalledKey),
+      files: recalled.map((memory) => memory.fileName),
       bytes: utf8ByteLength(text),
     }
     state.pinnedRecalls.push(pin)
     return pin
   }
 
-  getPinnedRecalls<Anchor>(sessionID: string): PinnedRecall<Anchor>[] {
+  getPinnedRecalls(sessionID: string): readonly PinnedRecall[] {
     const state = this.sessions.get(sessionID)
     if (!state || state.ignored) return []
-    return state.pinnedRecalls as PinnedRecall<Anchor>[]
+    return state.pinnedRecalls
   }
 
   prunePinnedRecalls(sessionID: string, keep: (pin: PinnedRecall) => boolean): void {
@@ -242,27 +214,24 @@ export class RecallCoordinator {
     state.pinnedRecalls = state.pinnedRecalls.filter(keep)
   }
 
-  // Snapshots MEMORY.md once per session / compaction epoch so live memory_save or background
-  // extraction edits do not mutate the system prompt mid-session and invalidate the prompt cache.
-  getIndexSnapshot(sessionID: string | undefined): string {
-    if (!sessionID) return this.deps.store.readIndex()
-    const now = this.now()
-    this.evictStale(now)
-    const state = this.getOrCreateState(sessionID, now)
-    if (state.indexSnapshot === undefined) {
-      state.indexSnapshot = this.deps.store.readIndex()
+  // Renders and caches the truncated `## MEMORY.md` section once per session / compaction epoch so
+  // live memory_save or background extraction edits do not mutate `system` mid-session and large
+  // index files are never re-truncated on every request.
+  getIndexSection(sessionID: string | undefined): string {
+    if (!sessionID) return formatIndexSection(this.deps.store.readIndex(), Boolean(this.deps.store.readOnly))
+    const state = this.touchSession(sessionID, this.now())
+    if (state.indexSection === undefined) {
+      state.indexSection = formatIndexSection(this.deps.store.readIndex(), Boolean(this.deps.store.readOnly))
     }
-    return state.indexSnapshot
+    return state.indexSection
   }
 
-  // Records a memory already read or written by the main agent (via memory_read / memory_save) so
-  // the recall selector does not redundantly re-surface it in the same compaction epoch.
-  markSurfaced(sessionID: string | undefined, key: string): void {
-    if (!sessionID || !key || this.deps.owned.has(sessionID)) return
-    const now = this.now()
-    this.evictStale(now)
-    const state = this.getOrCreateState(sessionID, now)
-    state.readKeys.add(key)
+  // Records a memory already read or written by the main agent (canonical relative filename, e.g.
+  // `team/conventions.md`) so recall does not redundantly re-surface it in this compaction epoch.
+  markSurfaced(sessionID: string | undefined, fileName: string): void {
+    if (!sessionID || !fileName || this.deps.owned.has(sessionID)) return
+    const state = this.touchSession(sessionID, this.now())
+    state.surfacedFiles.add(fileName)
   }
 
   // Resets compaction-epoch state: MEMORY.md is re-snapshotted on the next turn and old recall
@@ -271,9 +240,9 @@ export class RecallCoordinator {
   onCompacted(sessionID: string): void {
     const state = this.sessions.get(sessionID)
     if (!state) return
-    state.indexSnapshot = undefined
+    state.indexSection = undefined
     state.pinnedRecalls = []
-    state.readKeys.clear()
+    state.surfacedFiles.clear()
     state.prefetch = undefined
     state.turnID = undefined
   }
@@ -291,12 +260,12 @@ export class RecallCoordinator {
     return this.sessions.size
   }
 
-  private knownSurfacedKeys(state: SessionState): Set<string> {
-    const keys = new Set<string>(state.readKeys)
+  private knownSurfacedFiles(state: SessionState): Set<string> {
+    const files = new Set<string>(state.surfacedFiles)
     for (const pin of state.pinnedRecalls) {
-      for (const key of pin.keys) keys.add(key)
+      for (const file of pin.files) files.add(file)
     }
-    return keys
+    return files
   }
 
   private surfacedBytes(state: SessionState): number {
@@ -315,22 +284,30 @@ export class RecallCoordinator {
     })
   }
 
-  // Drops the turn cache of sessions idle for longer than the TTL. An ignored session keeps its
-  // entry (only the epoch/turn cache is cleared) so the instruction survives until the session is
-  // deleted.
-  private evictStale(now: number): void {
+  // Drops the epoch/turn cache of *other* sessions idle past the TTL or exceeding the LRU bound.
+  // An ignored session keeps its entry (only its epoch/turn cache is cleared) so the instruction
+  // survives until the session is deleted.
+  private evictStale(now: number, activeSessionID?: string): void {
     const cutoff = now - SESSION_STATE_TTL_MS
     for (const [id, state] of this.sessions) {
+      if (id === activeSessionID) continue
       if (state.updatedAt >= cutoff) continue
       if (state.ignored) {
         state.prefetch = undefined
         state.turnID = undefined
-        state.indexSnapshot = undefined
+        state.indexSection = undefined
         state.pinnedRecalls = []
-        state.readKeys.clear()
+        state.surfacedFiles.clear()
       } else {
         this.sessions.delete(id)
       }
+    }
+
+    if (this.sessions.size <= MAX_TRACKED_SESSIONS) return
+    for (const [id, state] of this.sessions) {
+      if (this.sessions.size <= MAX_TRACKED_SESSIONS) break
+      if (id === activeSessionID || state.ignored) continue
+      this.sessions.delete(id)
     }
   }
 
@@ -340,14 +317,25 @@ export class RecallCoordinator {
     if (!config.recall.enabled || !host || !isUsefulRecallQuery(query)) return undefined
     if (this.surfacedBytes(state) >= MAX_SESSION_RECALL_BYTES) return undefined
 
-    const alreadySurfaced = this.knownSurfacedKeys(state)
-    for (const key of turn.surfaced()) alreadySurfaced.add(key)
+    const alreadySurfaced = this.knownSurfacedFiles(state)
+    if (turn.surfaced) {
+      for (const key of turn.surfaced()) alreadySurfaced.add(key)
+    }
     const recentTools = turn.recentTools()
-    const headers = store.scan().filter((header) => !alreadySurfaced.has(surfaceKey(header)))
+    const headers = store
+      .scan()
+      .filter((header) => !alreadySurfaced.has(header.filename) && !alreadySurfaced.has(surfaceKey(header)))
     if (headers.length === 0) return undefined
 
     const now = this.now()
-    const promise = selectRelevantMemories({
+    const prefetch: Prefetch = {
+      turnID: turn.turnID,
+      promise: Promise.resolve([]),
+      settled: false,
+      waited: false,
+      consumed: false,
+    }
+    prefetch.promise = selectRelevantMemories({
       host,
       parentSessionID: turn.sessionID,
       query,
@@ -359,18 +347,18 @@ export class RecallCoordinator {
       onSessionCreated: (id) => owned.add(id),
       onSessionFinished: (id) => owned.release(id, SELECTOR_GRACE_MS),
     })
-      .then((selected) =>
-        recallSelectedMemories(headers, selected, alreadySurfaced, {
+      .then((selected) => {
+        prefetch.settled = true
+        return recallSelectedMemories(headers, selected, alreadySurfaced, {
           maxMemories: config.recall.maxMemories,
           now,
-        }),
-      )
-      .catch(() => [] as RecalledMemory[])
+        })
+      })
+      .catch(() => {
+        prefetch.settled = true
+        return [] as RecalledMemory[]
+      })
 
-    const prefetch: Prefetch = { turnID: turn.turnID, promise, settled: false, waited: false, consumed: false }
-    void promise.finally(() => {
-      prefetch.settled = true
-    })
     return prefetch
   }
 }

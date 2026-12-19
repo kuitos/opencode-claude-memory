@@ -686,16 +686,33 @@ describe("ExtractionCoordinator v1 migration (review F11)", () => {
 })
 
 describe("ExtractionCoordinator recall-block guard (#68)", () => {
-  test("ignores injected recall reminder parts even when not flagged synthetic", () => {
+  test("ignores exact injected recall envelopes and ignored parts, while preserving user prose quoting the marker", () => {
     const recallBlock = `<system-reminder>\n${RECALLED_MEMORY_MARKER}\n## Recalled Memories\n\n### Secret (user)\nDo not re-extract\n</system-reminder>`
     const onlyRecall = [message("user", [textPart(recallBlock)], { id: "u1" })]
     expect(hasExtractableUserMessage(onlyRecall)).toBe(false)
     expect(buildConversationForExtraction(onlyRecall, 10_000)).toBe("")
 
-    const mixed = [message("user", [textPart("Real user fact to keep"), textPart(recallBlock)], { id: "u2" })]
+    const onlyIgnored = [
+      message("user", [{ ...textPart("internal ignored text"), ignored: true } as never], { id: "u_ign" }),
+    ]
+    expect(hasExtractableUserMessage(onlyIgnored)).toBe(false)
+    expect(buildConversationForExtraction(onlyIgnored, 10_000)).toBe("")
+
+    const mixed = [
+      message(
+        "user",
+        [
+          textPart(`Real user question mentioning ${RECALLED_MEMORY_MARKER}`),
+          { ...textPart("ignored note"), ignored: true } as never,
+          textPart(recallBlock),
+        ],
+        { id: "u2" },
+      ),
+    ]
     expect(hasExtractableUserMessage(mixed)).toBe(true)
     const transcript = buildConversationForExtraction(mixed, 10_000)
-    expect(transcript).toContain("Real user fact to keep")
+    expect(transcript).toContain(`Real user question mentioning ${RECALLED_MEMORY_MARKER}`)
     expect(transcript).not.toContain("Do not re-extract")
+    expect(transcript).not.toContain("ignored note")
   })
 })

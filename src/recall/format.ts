@@ -102,7 +102,7 @@ export function recallSelectedMemories(
     seen.add(filename)
 
     const header = byFilename.get(filename)
-    if (!header || alreadySurfaced.has(surfaceKey(header))) continue
+    if (!header || alreadySurfaced.has(header.filename) || alreadySurfaced.has(surfaceKey(header))) continue
 
     recalled.push(recalledMemoryFromHeader(header, readMemoryBody(header.filePath), now))
     if (recalled.length >= maxMemories) break

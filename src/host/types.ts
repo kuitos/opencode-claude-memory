@@ -13,6 +13,7 @@ export type TranscriptPart = {
   type?: string
   text?: string
   synthetic?: boolean
+  ignored?: boolean
   tool?: string
   state?: { status?: string; output?: string }
 }

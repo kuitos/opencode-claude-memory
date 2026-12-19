@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { buildMemorySystemPrompt } from "../src/prompt/systemPrompt.js"
-import { formatRecalledMemories, recallSelectedMemories } from "../src/recall/format.js"
+import { formatRecalledReminder, recallSelectedMemories } from "../src/recall/format.js"
 import { cleanupTempDirs, makeStore } from "./helpers/index.js"
 
 afterEach(cleanupTempDirs)
@@ -42,11 +42,12 @@ describe("end-to-end memory lifecycle", () => {
 
     const recalled = recallSelectedMemories(store.scan(), ["feedback_testing.md"])
     expect(recalled[0]?.name).toBe("Testing Approach")
-    const prompt = buildMemorySystemPrompt(store, formatRecalledMemories(recalled))
+    const prompt = buildMemorySystemPrompt(store)
     expect(prompt).toContain("# Auto Memory")
     expect(prompt).toContain("feedback_testing.md")
-    expect(prompt).toContain("## Recalled Memories")
-    expect(prompt).toContain("Never mock the database.")
+    const reminder = formatRecalledReminder(recalled)
+    expect(reminder).toContain("## Recalled Memories")
+    expect(reminder).toContain("Never mock the database.")
 
     expect(store.delete("project_freeze").deleted).toBe(true)
     expect(store.list().map((e) => e.name)).not.toContain("Merge Freeze")

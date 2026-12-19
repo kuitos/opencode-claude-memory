@@ -2,11 +2,10 @@
 //
 // The event stream is global across server locations, and the session execution events carry no
 // location at all, so the adapter only acts on sessions it knows belong to its own location: those
-// created here (`session.created` with this location) or seen by the location-scoped prompt and
-// context hooks. Turn boundaries: `session.execution.started` = busy, `succeeded` / `failed` /
-// `interrupted` = idle. Compaction end (`session.compaction.ended`) refreshes the frozen
-// MEMORY.md snapshot and clears recall pins. The deprecated `session.status` / `session.idle`
-// events are honoured too.
+// created here (`session.created` with this location) or seen by the location-scoped context hook.
+// Turn boundaries: `session.execution.started` = busy, `succeeded` / `failed` / `interrupted` =
+// idle. Compaction end (`session.compaction.ended`) refreshes the frozen MEMORY.md section and
+// clears recall pins. The deprecated `session.status` / `session.idle` events are honoured too.
 import { MEMORY_AGENTS, type MemoryAgents } from "../../config.js"
 import type { ExtractionCoordinator } from "../../extraction/ExtractionCoordinator.js"
 import { type RecallCoordinator, SESSION_STATE_TTL_MS } from "../../recall/RecallCoordinator.js"
@@ -28,6 +27,7 @@ const IDLE_EVENTS: readonly string[] = [
 ]
 
 export const MAX_IGNORED_FORKS = 512
+const MAX_PROMPTS_PER_SESSION = 128
 
 function rememberBounded(set: Set<string>, id: string, maxSize = MAX_IGNORED_FORKS): void {
   if (set.has(id)) set.delete(id)
@@ -50,13 +50,14 @@ export type V2EventDeps = {
 
 export class V2SessionEvents {
   // Tracked sessions → last time a hook or event saw them. Entries idle for longer than
-  // SESSION_STATE_TTL_MS are evicted so a long-running server does not leak; the next prompt or
-  // context hook tracks the session again.
+  // SESSION_STATE_TTL_MS are evicted so a long-running server does not leak; the next context
+  // hook tracks the session again.
   private readonly sessions = new Map<string, number>()
-  // Latest successful recent-tool list observed from `session.hook("context")` per session, so
-  // `session.hook("prompt")` (which has no message history) can pass accurate `recentTools` to
-  // the recall selector on the next turn.
-  private readonly lastRecentTools = new Map<string, readonly string[]>()
+  // Non-synthetic user prompts admitted via `session.hook("prompt")` (`messageID → trimmed text`),
+  // so `session.hook("context")` starts recall only for genuine user turns once they actually enter
+  // `event.messages` (preventing queued prompts, synthetic wakeups, restarted ignored sessions, and
+  // residual memory forks from prematurely firing `generate.text`).
+  private readonly userPrompts = new Map<string, Map<string, string>>()
   // Bounded sets of plugin forks that carry no `parentID` on V2: `seenForks` captures forks
   // announced on `session.created` (including when it races ahead of `session.create()`), while
   // `retainedForks` keeps forks whose cleanup delete failed or that a context hook observed under
@@ -88,29 +89,53 @@ export class V2SessionEvents {
   track(sessionID: string): void {
     if (this.deps.owned.has(sessionID) || this.isIgnoredFork(sessionID)) return
     const now = this.now()
-    this.evictStale(now)
     this.sessions.set(sessionID, now)
+    this.evictStale(now, sessionID)
   }
 
   isTracked(sessionID: string): boolean {
     return this.sessions.has(sessionID)
   }
 
-  setRecentTools(sessionID: string, tools: readonly string[]): void {
+  // Lightweight admission record from `session.hook("prompt")` (no tracking, no LLM call).
+  recordUserPrompt(sessionID: string, messageID: string, text: string): void {
     if (this.deps.owned.has(sessionID) || this.isIgnoredFork(sessionID)) return
-    this.lastRecentTools.set(sessionID, tools)
+    const trimmed = text.trim()
+    if (!trimmed) return
+    let map = this.userPrompts.get(sessionID)
+    if (!map) {
+      map = new Map()
+      this.userPrompts.set(sessionID, map)
+    }
+    if (map.has(messageID)) map.delete(messageID)
+    map.set(messageID, trimmed)
+    while (map.size > MAX_PROMPTS_PER_SESSION) {
+      const oldest = map.keys().next().value
+      if (oldest === undefined) break
+      map.delete(oldest)
+    }
   }
 
-  recentTools(sessionID: string): readonly string[] {
-    return this.lastRecentTools.get(sessionID) ?? []
+  // Checks whether a user message in `event.messages` corresponds to an admitted non-synthetic
+  // user prompt, returning its canonical `messageID` when matched.
+  matchUserPrompt(sessionID: string, messageID: string | undefined, text: string): string | undefined {
+    const map = this.userPrompts.get(sessionID)
+    if (!map || map.size === 0) return undefined
+    if (messageID !== undefined) return map.has(messageID) ? messageID : undefined
+    const trimmed = text.trim()
+    let matched: string | undefined
+    for (const [id, recorded] of map) {
+      if (recorded === trimmed) matched = id
+    }
+    return matched
   }
 
-  private evictStale(now: number): void {
+  private evictStale(now: number, activeSessionID?: string): void {
     const cutoff = now - SESSION_STATE_TTL_MS
     for (const [id, seenAt] of this.sessions) {
-      if (seenAt >= cutoff) continue
+      if (id === activeSessionID || seenAt >= cutoff) continue
       this.sessions.delete(id)
-      this.lastRecentTools.delete(id)
+      this.userPrompts.delete(id)
     }
   }
 
@@ -141,7 +166,6 @@ export class V2SessionEvents {
     this.sessions.set(sessionID, this.now())
 
     if (type === "session.compaction.ended" || type === "session.compacted") {
-      this.lastRecentTools.delete(sessionID)
       this.deps.recall.onCompacted?.(sessionID)
     } else if (type === "session.execution.started") {
       this.deps.extraction.onSessionStatus(sessionID, "busy")
@@ -156,7 +180,7 @@ export class V2SessionEvents {
 
   private forget(sessionID: string): void {
     this.sessions.delete(sessionID)
-    this.lastRecentTools.delete(sessionID)
+    this.userPrompts.delete(sessionID)
     this.deps.recall.forget(sessionID)
     this.deps.extraction.onSessionDeleted(sessionID)
   }

@@ -62,18 +62,18 @@ describe("buildMemorySystemPrompt", () => {
     expect(prompt).not.toContain("currently empty")
   })
 
-  test("can suppress the index and append recalled memories", () => {
+  test("can suppress the index or render a pre-snapshotted index section", () => {
     const store = makeStore()
     writeFileSync(store.entrypoint, "- [Hidden Memory](hidden.md) — Should not be injected\n", "utf-8")
 
-    const suppressed = buildMemorySystemPrompt(store, undefined, { includeIndex: false })
+    const suppressed = buildMemorySystemPrompt(store, { includeIndex: false })
     expect(suppressed).toContain("# Auto Memory")
     expect(suppressed).not.toContain(`## ${ENTRYPOINT_NAME}`)
     expect(suppressed).not.toContain("Hidden Memory")
 
-    const recalled = buildMemorySystemPrompt(store, "## Recalled Memories\n\n### Test (user)\nTest content")
-    expect(recalled).toContain("### Test (user)")
-    expect(buildMemorySystemPrompt(store, "")).not.toContain("## Recalled Memories")
+    const frozen = buildMemorySystemPrompt(store, { indexSection: "## MEMORY.md\n\n- [Frozen](frozen.md) — snapshot" })
+    expect(frozen).toContain("- [Frozen](frozen.md) — snapshot")
+    expect(frozen).not.toContain("Hidden Memory")
   })
 })
 

@@ -249,6 +249,7 @@ describe("V2 setup: hooks", () => {
     const { cleanup, claudeConfigDir } = await setupV2(mock)
     const store = storeFor(mock.directory, claudeConfigDir)
     seedMemory(store, { fileName: "deploy", name: "Deploy", description: "Deploy rules", content: "Blue-green" })
+    seedMemory(store, { fileName: "extra", name: "Extra", description: "Extra context", content: "Details" })
     seedMemory(store, { fileName: "ci", name: "CI", description: "CI runner rules", content: "Use depot" })
 
     const u1 = { id: "m1", role: "user", content: [{ type: "text", text: "how do we deploy?" }] }
@@ -326,6 +327,92 @@ describe("V2 setup: hooks", () => {
       refreshed = probe.system[0]?.text.includes("Fresh") === true
     }
     expect(refreshed).toBe(true)
+    await cleanup()
+  })
+
+  test("④ V2 guards queued prompts, restarted ignored sessions, shared assistant/tool IDs, and 3-turn recentTools window", async () => {
+    const prompts: string[] = []
+    let releaseSlow: (() => void) | undefined
+    const mock = makeV2Context({
+      options: { recall: { waitMs: 20 } },
+      generate: async (prompt) => {
+        prompts.push(prompt)
+        if (prompts.length === 1) {
+          await new Promise<void>((resolve) => {
+            releaseSlow = resolve
+          })
+          return '{"selected_memories":["deploy.md"]}'
+        }
+        return '{"selected_memories":[]}'
+      },
+    })
+    const { cleanup, claudeConfigDir } = await setupV2(mock)
+    const store = storeFor(mock.directory, claudeConfigDir)
+    seedMemory(store, { fileName: "deploy", name: "Deploy", description: "Deploy rules", content: "Blue-green" })
+    seedMemory(store, { fileName: "extra", name: "Extra", description: "Extra context", content: "Details" })
+
+    // 1. Restarted ignored session: `prompt` must NOT fire `generate.text` before `context` replays history.
+    await runHook(mock, "prompt", {
+      sessionID: "ses_restarted",
+      messageID: "m_after",
+      prompt: { text: "how do we deploy?" },
+    })
+    expect(prompts).toHaveLength(0)
+    const restartedCtx = {
+      sessionID: "ses_restarted",
+      system: [] as Array<{ text: string }>,
+      messages: [
+        { id: "m_before", role: "user", content: [{ type: "text", text: "ignore memory please" }] },
+        { id: "m_after", role: "user", content: [{ type: "text", text: "how do we deploy?" }] },
+      ],
+    }
+    await runHook(mock, "context", restartedCtx)
+    expect(prompts).toHaveLength(0)
+    expect(restartedCtx.system[0]?.text).not.toContain("## MEMORY.md")
+
+    // 2. Queued Turn 2 during Turn 1 must not clobber Turn 1's slow recall, and shared assistant/tool
+    //    message IDs must anchor AFTER the `tool` message, never between tool-call and tool-result.
+    const u1 = { id: "m1", role: "user", content: [{ type: "text", text: "how do we deploy?" }] }
+    await runHook(mock, "prompt", { sessionID: "ses_q", messageID: "m1", prompt: { text: "how do we deploy?" } })
+    await runHook(mock, "context", { sessionID: "ses_q", system: [], messages: [u1] })
+    // User queues Turn 2 while Turn 1 is mid-tool-call.
+    await runHook(mock, "prompt", {
+      sessionID: "ses_q",
+      messageID: "m2",
+      delivery: "queue",
+      prompt: { text: "plain question without tools" },
+    })
+    releaseSlow?.()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    const a1 = { id: "shared_a1", role: "assistant", content: [{ type: "tool-call", id: "tc1", name: "old_tool" }] }
+    const t1 = {
+      id: "shared_a1",
+      role: "tool",
+      content: [{ type: "tool-result", id: "tc1", result: { type: "text", value: "ok" } }],
+    }
+    const step2 = { sessionID: "ses_q", system: [] as Array<{ text: string }>, messages: [u1, a1, t1] }
+    await runHook(mock, "context", step2)
+    expect(prompts).toHaveLength(1)
+    expect(step2.messages).toHaveLength(4)
+    expect(step2.messages[1]?.role).toBe("assistant")
+    expect(step2.messages[2]?.role).toBe("tool")
+    expect(step2.messages[3]?.role).toBe("user")
+    expect(((step2.messages[3]?.content as Array<{ text?: string }> | undefined) ?? [])[0]?.text).toContain(
+      "Blue-green",
+    )
+
+    // 3. Three-turn recentTools window: Turn 1 used `old_tool`, Turn 2 used NO tools -> Turn 3 must NOT receive `old_tool`.
+    const u2 = { id: "m2", role: "user", content: [{ type: "text", text: "plain question without tools" }] }
+    const a2 = { id: "a2", role: "assistant", content: [{ type: "text", text: "plain answer" }] }
+    await runHook(mock, "context", { sessionID: "ses_q", system: [], messages: [u1, a1, t1, u2] })
+    expect(prompts).toHaveLength(2)
+    expect(prompts[1]).toContain("Recently used tools: old_tool")
+
+    const u3 = { id: "m3", role: "user", content: [{ type: "text", text: "third turn question here" }] }
+    await runHook(mock, "prompt", { sessionID: "ses_q", messageID: "m3", prompt: { text: "third turn question here" } })
+    await runHook(mock, "context", { sessionID: "ses_q", system: [], messages: [u1, a1, t1, u2, a2, u3] })
+    expect(prompts).toHaveLength(3)
+    expect(prompts[2]).not.toContain("old_tool")
     await cleanup()
   })
 

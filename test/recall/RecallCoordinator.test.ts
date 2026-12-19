@@ -163,48 +163,100 @@ describe("RecallCoordinator prefetch", () => {
     expect(prompt).not.toContain("testing_pref.md")
   })
 
-  test("markSurfaced prevents already-read or saved memories from being recalled until compaction", async () => {
-    const { recall, selector } = setup({ selections: [["testing_pref.md", "grep_ref.md"], ["testing_pref.md"]] })
-    recall.markSurfaced("ses_read", "Testing Preference|feedback")
-    const output = { messages: [userMessage("How should we test database changes?", "ses_read", { id: "m1" })] }
+  test("markSurfaced deduplicates by canonical relative filename so duplicate basenames do not mask each other", async () => {
+    const store = makeStore()
+    seedMemory(store, { fileName: "a/rules", name: "rules", description: "Team A rules", content: "Use A" })
+    seedMemory(store, { fileName: "b/rules", name: "rules", description: "Team B rules", content: "Use B" })
+    const selector = makeSelectorClient([["a/rules.md", "b/rules.md"], ["a/rules.md"]])
+    const config = makeConfig({ recall: { waitMs: 1_500 } }, store.claudeConfigDir)
+    const recall = new RecallCoordinator(makeDeps({ store, config, client: selector.client }))
+
+    recall.markSurfaced("ses_read", "a/rules.md")
+    const output = { messages: [userMessage("Which team rules apply here?", "ses_read", { id: "m1" })] }
     await recall.onMessagesTransform(output)
     const prompt = selectorPromptText(selector.calls.find((c) => c.method === "prompt")?.options)
-    expect(prompt).not.toContain("testing_pref.md")
-    expect(recallTexts(output.messages).join("\n")).toContain("Grep Tool API")
+    expect(prompt).not.toContain("a/rules.md")
+    expect(prompt).toContain("b/rules.md")
+    expect(recallTexts(output.messages).join("\n")).toContain("Use B")
 
-    // Compaction clears read tracking and pins, allowing the memory to surface again.
+    // Compaction clears surfaced files and pins, allowing a/rules.md to surface again.
     recall.onCompacted("ses_read")
-    const afterCompact = { messages: [userMessage("Remind me of database tests", "ses_read", { id: "m2" })] }
+    const afterCompact = { messages: [userMessage("Remind me of Team A rules", "ses_read", { id: "m2" })] }
     await recall.onMessagesTransform(afterCompact)
-    expect(recallTexts(afterCompact.messages).join("\n")).toContain("Testing Preference")
+    expect(recallTexts(afterCompact.messages).join("\n")).toContain("Use A")
   })
 
-  test("freezes MEMORY.md index snapshot and pinned recall age bytes across time until compaction", async () => {
-    const start = Date.now()
-    let now = start
-    const { store, recall } = setup({ now: () => now })
-    const snap1 = recall.getIndexSnapshot("ses_freeze")
+  test("freezes MEMORY.md section and pinned recall bytes across a >1-day age threshold and >1h pause until compaction", async () => {
+    const { store, recall } = setup({
+      now: () => now,
+    })
+    const mtime = store.scan().find((h) => h.filename === "testing_pref.md")?.mtimeMs ?? Date.now()
+    // Start 47h45m after mtime (ageInDays === 1 -> no staleness warning yet).
+    let now = mtime + 47 * 60 * 60 * 1000 + 45 * 60 * 1000
+
+    const snap1 = recall.getIndexSection("ses_freeze")
     expect(snap1).toContain("Testing Preference")
 
     const u1 = userMessage("How should we test database changes?", "ses_freeze", { id: "m1" })
     const t1 = { messages: [u1] }
     await recall.onMessagesTransform(t1)
     const firstPinBytes = recallTexts(t1.messages)[0]
+    expect(firstPinBytes).toBeDefined()
+    expect(firstPinBytes).toContain("Use real databases.")
+    expect(firstPinBytes).not.toContain("days old")
 
-    // Mutate MEMORY.md on disk and advance clock within the session TTL (crossing an age boundary
-    // without going idle): both snapshot and pinned recall stay byte-identical.
+    // Mutate MEMORY.md on disk and advance clock by 90 minutes (> SESSION_STATE_TTL_MS AND crosses
+    // the 48h -> 2-day staleness threshold): active session must NOT self-evict, so frozen index
+    // section and pinned recall bytes remain byte-identical.
     seedMemory(store, { fileName: "new_mem", name: "New Memory", description: "Added mid-session", content: "New" })
-    now += 30 * 60 * 1000
-    expect(recall.getIndexSnapshot("ses_freeze")).toBe(snap1)
-    expect(recall.getIndexSnapshot("ses_freeze")).not.toContain("New Memory")
+    now += 90 * 60 * 1000
+    expect(recall.getIndexSection("ses_freeze")).toBe(snap1)
+    expect(recall.getIndexSection("ses_freeze")).not.toContain("New Memory")
 
     const t2 = { messages: [u1, message("assistant", [textPart("ok")], { sessionID: "ses_freeze", id: "a1" })] }
     await recall.onMessagesTransform(t2)
     expect(recallTexts(t2.messages)[0]).toBe(firstPinBytes)
 
-    // Compaction refreshes the index snapshot.
+    // Compaction refreshes the index section and clears pins, so re-recalling now produces the 2-day warning.
     recall.onCompacted("ses_freeze")
-    expect(recall.getIndexSnapshot("ses_freeze")).toContain("New Memory")
+    expect(recall.getIndexSection("ses_freeze")).toContain("New Memory")
+    const t3 = { messages: [userMessage("How should we test database changes?", "ses_freeze", { id: "m2" })] }
+    await recall.onMessagesTransform(t3)
+    expect(recallTexts(t3.messages)[0]).toContain("2 days old")
+  })
+
+  test("stale in-flight prefetch does not commit if compacted or deleted while awaiting", async () => {
+    const { recall, selector } = setup({ waitMs: 500 })
+    const gate = deferred<unknown>()
+    selector.raw.session.prompt = async (options: unknown) => {
+      selector.calls.push({ method: "prompt", options })
+      await gate.promise
+      return { data: { info: { structured: { selected_memories: ["testing_pref.md"] } }, parts: [] } }
+    }
+
+    const u1 = userMessage("How should we test database changes?", "ses_race", { id: "m1" })
+    const inFlight = recall.onMessagesTransform({ messages: [u1] })
+    // Compaction fires while `consumeAndPin` is awaiting the selector response.
+    recall.onCompacted("ses_race")
+    gate.resolve(undefined)
+    await inFlight
+
+    expect(recall.getPinnedRecalls("ses_race")).toEqual([])
+  })
+
+  test("reverting a message carrying a pinned recall frees its dedup slot before the next turn selects candidates", async () => {
+    const { recall, selector } = setup({ selections: [["testing_pref.md"], ["testing_pref.md"]] })
+    const u1 = userMessage("How should we test database changes?", "ses_rev", { id: "m1" })
+    const out1 = { messages: [u1] }
+    await recall.onMessagesTransform(out1)
+    expect(recallTexts(out1.messages)[0]).toContain("Testing Preference")
+
+    // User reverts `m1` and sends a replacement `m2`: `m1` is gone from messages, so its pin is
+    // pruned BEFORE `onTurn` filters candidates and `testing_pref.md` is eligible again immediately.
+    const out2 = { messages: [userMessage("How should we test database changes instead?", "ses_rev", { id: "m2" })] }
+    await recall.onMessagesTransform(out2)
+    expect(selector.calls.filter((c) => c.method === "prompt")).toHaveLength(2)
+    expect(recallTexts(out2.messages)[0]).toContain("Testing Preference")
   })
 
   test("stops starting recall prefetches once cumulative session recall bytes hit MAX_SESSION_RECALL_BYTES", async () => {
@@ -260,17 +312,13 @@ describe("RecallCoordinator prefetch", () => {
     expect(disabled.selector.calls).toHaveLength(0)
   })
 
-  test("skips sessions owned by the plugin and warns once for a missing sessionID", async () => {
-    const { recall, selector, owned, entries } = setup()
+  test("skips sessions owned by the plugin", async () => {
+    const { recall, selector, owned } = setup()
     owned.add("fork_1")
     await recall.onMessagesTransform({
       messages: [userMessage("How should we test database changes?", "fork_1", { id: "m1" })],
     })
     expect(selector.calls).toHaveLength(0)
-
-    expect(await recall.takeRecalled(undefined)).toEqual([])
-    expect(await recall.takeRecalled(undefined)).toEqual([])
-    expect(entries.filter((e) => e.level === "warn")).toHaveLength(1)
   })
 })
 
